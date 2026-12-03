@@ -26,6 +26,9 @@ import ./audio/codecs/opus_silk_header
 import ./audio/codecs/opus_silk_frame
 import ./audio/codecs/opus_silk_gains
 import ./audio/codecs/opus_silk_lsf
+import ./audio/codecs/opus_silk_nlsf
+import ./audio/codecs/opus_silk_nlsf2
+import ./audio/codecs/opus_silk_lpc
 import ./audio/codecs/alac
 import ./audio/dsp
 import ./audio/formats/wav
@@ -60,6 +63,9 @@ export opus_silk_header
 export opus_silk_frame
 export opus_silk_gains
 export opus_silk_lsf
+export opus_silk_nlsf
+export opus_silk_nlsf2
+export opus_silk_lpc
 export alac
 export dsp
 export wav
