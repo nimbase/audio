@@ -20,6 +20,7 @@ import ./audio/codecs/vorbis
 import ./audio/codecs/mpa
 import ./audio/codecs/mpaenc
 import ./audio/codecs/aac
+import ./audio/codecs/opus
 import ./audio/codecs/alac
 import ./audio/dsp
 import ./audio/formats/wav
@@ -48,6 +49,7 @@ export vorbis
 export mpa
 export mpaenc
 export aac
+export opus
 export alac
 export dsp
 export wav

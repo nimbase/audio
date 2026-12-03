@@ -344,7 +344,14 @@ if probeWav(bytes) == 255:
   - [ ] ALAC encoder
   - [ ] AIFF muxer
   - [ ] CAF muxer
-  - [ ] Pure-Nim Opus + HE-AAC ports (fixture/matrix validation)
+  - [ ] Pure-Nim Opus decoder (Step A landed: RFC 6716 §3.1/§3.2
+    TOC + frame packing, RFC 7845 §5.1/§5.1.1 OpusHead, stub decoder
+    with AudioError-only hostile gates in `tests/topus.nim`;
+    SILK/CELT layer decode next) + HE-AAC port
+    (fixture/matrix validation). Spec:
+    [RFC 6716](https://tools.ietf.org/rfc/rfc6716.txt),
+    [RFC 7845](https://tools.ietf.org/rfc/rfc7845.txt),
+    [RFC 8251](https://tools.ietf.org/rfc/rfc8251.txt)
   - [ ] Streaming I/O for the remaining formats
   - [ ] Encoder-side perf (Huffman table-select hotspot behind the
     ~0.1x noise encode, Bark/MDCT SIMD)
@@ -364,6 +371,8 @@ if probeWav(bytes) == 255:
 - [oxideav-aac](https://github.com/OxideAV/oxideav-aac): reference for
   the AAC-LC encoder (forward MDCT, §4.6.2 quantizer, masking-spread
   scalefactors, Table 4.95 codebooks, sectioning).
+- [oxideav-opus](https://github.com/OxideAV/oxideav-opus): reference for
+  the Opus decoder (TOC/framing, OpusHead, range coder, SILK/CELT).
 
 ### ❤ Contributions & Support
 - 🐛 Found a bug? [Create a new Issue](https://github.com/nimbase/audio/issues)
