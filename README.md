@@ -356,7 +356,7 @@ if probeWav(bytes) == 255:
     end-to-end decode bit-exact vs the reference crate with SNR
     floors vs ffmpeg (resampler is non-normative); AudioError-only
     hostile gates in `tests/topus*.nim` (17 suites);
-    CELT-only decode next) + HE-AAC port
+    CELT-only decode next (band layout landed)) + HE-AAC port
     (fixture/matrix validation). Spec:
     [RFC 6716](https://tools.ietf.org/rfc/rfc6716.txt),
     [RFC 7845](https://tools.ietf.org/rfc/rfc7845.txt),
