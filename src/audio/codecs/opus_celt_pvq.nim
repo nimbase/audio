@@ -8,6 +8,7 @@
 
 import std/bitops
 import std/math
+import ./opus_range
 import ./../errors
 
 const
@@ -238,3 +239,73 @@ proc stereoMerge*(x, y: var openArray[float64]; mid: float64) =
     let r = y[k]
     x[k] = lgain * (l - r)
     y[k] = rgain * (l + r)
+
+proc expRotation1*(x: var openArray[float64]; stride: int; c, s: float64) =
+  ## One spreading-rotation sweep (forward pairing then the trailing
+  ## element pass).
+  let n = x.len
+  if n < 2 * stride:
+    return
+  for i in 0 ..< n - stride:
+    let x1 = x[i]
+    let x2 = x[i + stride]
+    x[i + stride] = c * x2 + s * x1
+    x[i] = c * x1 - s * x2
+  var i = n - 2 * stride - 1
+  while i >= 0:
+    let x1 = x[i]
+    let x2 = x[i + stride]
+    x[i + stride] = c * x2 + s * x1
+    x[i] = c * x1 - s * x2
+    dec i
+
+proc expRotation*(x: var openArray[float64]; dir, stride, k: int;
+    spread: uint8) =
+  ## §4.3.4.3 spreading rotation; `dir = -1` is the decode direction.
+  const SpreadFactor = [15'i32, 10, 5]
+  let n = x.len
+  if 2 * k >= n or spread == 0:
+    return
+  let factor = SpreadFactor[spread.int - 1]
+  let gain = n.float64 / (n.float64 + (factor * k.int32).float64)
+  let theta = 0.5 * gain * gain
+  let c = cos(0.5 * PI * theta)
+  let s = cos(0.5 * PI * (1.0 - theta))
+  var stride2 = 0
+  if n >= 8 * stride:
+    stride2 = 1
+    while (stride2 * stride2 + stride2) * stride + (stride shr 2) < n:
+      inc stride2
+  let sub = n div stride
+  for i in 0 ..< stride:
+    let a = i * sub
+    let b = (i + 1) * sub
+    if dir < 0:
+      if stride2 != 0:
+        expRotation1(x.toOpenArray(a, b - 1), stride2, s, c)
+      expRotation1(x.toOpenArray(a, b - 1), 1, c, s)
+    else:
+      expRotation1(x.toOpenArray(a, b - 1), 1, c, -s)
+      if stride2 != 0:
+        expRotation1(x.toOpenArray(a, b - 1), stride2, s, -c)
+
+proc algUnquant*(d: var OpusRangeDecoder; x: var openArray[float64];
+    k: int32; spread: uint8; blocks: int; gain: float64): uint32 =
+  ## §4.3.4.2 leaf-band PVQ decode into `x` at L2 norm `gain`;
+  ## returns the collapse mask.
+  let n = x.len
+  if k <= 0 or n <= 1:
+    raise decodeError("opus: PVQ leaf needs pulses and dimensions")
+  let ft = pvqCodebookSize(n.uint32, k.uint32)
+  let index = d.decUint(ft)
+  if d.hasError():
+    raise decodeError("opus: corrupt PVQ codeword")
+  let vec = decodePvqVector(n.uint32, k.uint32, index)
+  var ryy = 0.0
+  for v in vec:
+    ryy += (v.float64) * (v.float64)
+  let g = gain / sqrt(max(ryy, 1e-15))
+  for i in 0 ..< n:
+    x[i] = g * vec[i].float64
+  expRotation(x, -1, 1, k.int, spread)
+  extractCollapseMask(vec, blocks)

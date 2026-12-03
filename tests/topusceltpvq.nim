@@ -2,6 +2,7 @@ import std/math
 import unittest
 
 import audio/codecs/opus_celt_pvq
+import audio/codecs/opus_range
 import audio/errors
 
 suite "opus celt pvq helpers (RFC 6716 4.3.4)":
@@ -108,6 +109,41 @@ suite "opus celt pvq codebook (RFC 6716 4.3.4.2)":
     let a = decodePvqVector(8, 4, 100)
     check decodePvqVector(8, 4, 100) == a
     check pvqL1Norm(a) == 4
+
+  test "rotation roundtrips and preserves norm":
+    for spread in [1'u8, 2, 3]:
+      var x = newSeq[float64](24)
+      for i in 0 ..< 24:
+        x[i] = ((i * 7 + 3) mod 11).float64 - 5.0
+      proc l2(v: openArray[float64]): float64 =
+        var s = 0.0
+        for e in v: s += e * e
+        sqrt(s)
+      # Renormalize to unit norm first.
+      let n0 = l2(x)
+      for e in x.mitems: e /= n0
+      let orig = x
+      expRotation(x, 1, 1, 4, spread)
+      check abs(l2(x) - 1.0) < 1e-9
+      expRotation(x, -1, 1, 4, spread)
+      for k in 0 ..< 24:
+        check abs(x[k] - orig[k]) < 1e-9
+
+  test "leaf decode yields gain norm and mask":
+    var d = initOpusRangeDecoder(
+      [0x9E'u8, 0x11, 0x5C, 0x33, 0x7A, 0x42, 0x99, 0x21])
+    var x = newSeq[float64](8)
+    let cm = algUnquant(d, x, 3, 2, 1, 0.75)
+    var e = 0.0
+    for v in x: e += v * v
+    check abs(sqrt(e) - 0.75) < 1e-9
+    check cm == 1
+    # Deterministic rerun.
+    var d2 = initOpusRangeDecoder(
+      [0x9E'u8, 0x11, 0x5C, 0x33, 0x7A, 0x42, 0x99, 0x21])
+    var x2 = newSeq[float64](8)
+    check algUnquant(d2, x2, 3, 2, 1, 0.75) == cm
+    check x2 == x
 
   test "collapse mask flags nonzero blocks":
     check extractCollapseMask([1'i32, 0, 0, 0, 0, 0], 2) == 0b01'u32
