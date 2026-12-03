@@ -12,7 +12,7 @@
 ## iCDF lengths, so decoded indices index safely by construction;
 ## only `AudioError` escapes.
 
-import ./opus
+import ./opus_types
 import ./opus_range
 import ./../errors
 

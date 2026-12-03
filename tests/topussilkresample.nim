@@ -1,5 +1,6 @@
 import unittest
 
+import audio/codecs/opus_types
 import audio/codecs/opus
 import audio/codecs/opus_silk_resample
 import audio/errors

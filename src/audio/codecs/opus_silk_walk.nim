@@ -13,7 +13,7 @@
 ## Only `AudioError` escapes.
 
 import std/options
-import ./opus
+import ./opus_types
 import ./opus_range
 import ./opus_silk_frame
 import ./opus_silk_gains
@@ -50,6 +50,7 @@ type
     sig*: SilkSignalType
     qoff*: SilkQoffType
     gainsQ16*: array[4, uint32]
+    logGains*: array[4, uint8] ## Integer log gains (carry base).
     numSubframes*: int
     i1*: uint8
     nlsf*: array[DLpcMax, int16]
@@ -153,13 +154,15 @@ proc decodeSilkWalkFrame*(d: var OpusRangeDecoder;
     raise decodeError("opus: corrupt SILK frame")
   let dq = gains.dequantQ16()
   var g16: array[4, uint32]
+  var lg: array[4, uint8]
   for k in 0 ..< nsub:
     g16[k] = dq[k]
+    lg[k] = gains.gains[k]
   var e: array[320, int32]
   for k in 0 ..< exc.len:
     e[k] = exc.eQ23[k]
   SilkWalkDecoded(sig: pre.sig, qoff: pre.qoff, gainsQ16: g16,
-    numSubframes: nsub, i1: i1, nlsf: nlsf, dLpc: stab.len,
+    logGains: lg, numSubframes: nsub, i1: i1, nlsf: nlsf, dLpc: stab.len,
     interpQ2: interp.wQ2, lpcSecond: second, lpcFirst: first,
     nlsfInterp: interp.wQ2.isSome and interp.wQ2.get < 4 and
       cfg.twentyMs,

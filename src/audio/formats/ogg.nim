@@ -1,14 +1,15 @@
-## Ogg demuxer (`OggReader`) for Vorbis streams.
+## Ogg demuxer (`OggReader`) for Vorbis and Opus streams.
 ##
 ## Ports `symphonia-format-ogg` (page/physical/logical layers, Vorbis
 ## mapping): OggS pages with MPEG-2 CRC-32 verification, segment tables,
 ## packet assembly across pages (continued packets), serial
 ## demultiplexing, Vorbis ident/comment/setup handling, per-packet
 ## duration/discard computation, granule chaining, binary-search seek.
-## Deviations: in-memory with an eager packet index (no streaming or
-## seekback buffers); chained Ogg bitstreams are rejected; non-Vorbis
-## serials are skipped (Opus/FLAC/Theora named if they are the only
-## streams).
+## Opus follows RFC 7845 §5/§4 (OpusHead params, OpusTags skip,
+## TOC-driven durations, pre-skip trim). Deviations: in-memory with an
+## eager packet index (no streaming or seekback buffers); chained Ogg
+## bitstreams are rejected; non-Vorbis/Opus serials are skipped
+## (FLAC/Theora named if they are the only streams).
 
 import std/options
 import std/sequtils
@@ -16,6 +17,7 @@ import std/tables
 import ./../audio
 import ./../checksum
 import ./../codecs
+import ./../codecs/opus_types
 import ./../codecs/vorbis
 import ./../errors
 import ./../formats
@@ -66,6 +68,9 @@ type
   OggStreamState = object
     serial*: uint32
     isVorbis*: bool
+    isOpus*: bool
+    opusSeen*: int    ## Header packets consumed (0 = head next).
+    opusPreSkipRem*: uint64 ## Pre-skip samples still to trim.
     unsupportedName*: string
     params*: AudioCodecParameters
     hasParams*: bool
@@ -194,6 +199,28 @@ proc detectOpus(data: openArray[uint8]): bool =
     data[2] == 0x75'u8 and data[3] == 0x73'u8 and data[4] == 0x48'u8 and
     data[5] == 0x65'u8 and data[6] == 0x61'u8 and data[7] == 0x64'u8
 
+proc detectOpusTags(data: openArray[uint8]): bool =
+  ## RFC 7845 §5.2 comment-header magic.
+  data.len >= 8 and data[0] == 0x4f'u8 and data[1] == 0x70'u8 and
+    data[2] == 0x75'u8 and data[3] == 0x73'u8 and data[4] == 0x54'u8 and
+    data[5] == 0x61'u8 and data[6] == 0x67'u8 and data[7] == 0x73'u8
+
+proc opusHeadParams*(body: seq[uint8]): tuple[
+    params: AudioCodecParameters, preSkip: uint64] =
+  ## Parses an OpusHead packet into track parameters (RFC 7845 §5.1).
+  ## Malformed headers raise `ekDecode`.
+  let head = parseOpusHead(body)
+  var params = forCodec(CodecOpus)
+  params.sampleRate = some(OpusSampleRateHz)
+  params.channels = some(opusChannelsToChannels(head.channelCount.int))
+  params.extraData = body
+  (params, head.preSkip.uint64)
+
+proc opusAudioDur*(body: openArray[uint8]): uint64 =
+  ## Decoded 48 kHz samples for one Opus audio packet (§3.1/§3.2).
+  ## Malformed packets raise `ekDecode`.
+  outputSamplesPerPacket(validateOpusPacket(body)).uint64
+
 proc detectFlac(data: openArray[uint8]): bool =
   data.len >= 5 and data[0] == 0x7f'u8 and data[1] == 0x46'u8 and
     data[2] == 0x4c'u8 and data[3] == 0x41'u8 and data[4] == 0x43'u8
@@ -310,13 +337,34 @@ proc openOgg*(data: seq[uint8]): OggReader =
           st.bs0exp = ident.bs0exp
           st.bs1exp = ident.bs1exp
         elif detectOpus(body):
-          st.unsupportedName = "opus"
+          let (params, preSkip) = opusHeadParams(body)
+          st.params = params
+          st.hasParams = true
+          st.isOpus = true
+          st.opusSeen = 1
+          st.opusPreSkipRem = preSkip
         elif detectFlac(body):
           st.unsupportedName = "flac"
         elif detectTheora(body):
           st.unsupportedName = "theora"
         continue
-      if not st.isVorbis:
+      if not st.isVorbis and not st.isOpus:
+        continue
+      if st.isOpus:
+        # Second packet is the OpusTags comment header: skip it when
+        # present (lenient when absent). Everything else is audio with
+        # a TOC-driven duration; pre-skip trims the frame start.
+        if st.opusSeen == 1:
+          st.opusSeen = 2
+          if detectOpusTags(body):
+            continue
+        let dur = opusAudioDur(body)
+        let drop = min(st.opusPreSkipRem, dur)
+        st.opusPreSkipRem -= drop
+        packetList.add(OggPacket(trackSerial: pg.serial, start: a,
+          stop: b, stored: isStored, storeStart: a, storeStop: b,
+          pts: st.nextPts, dur: dur, trimStart: drop, trimEnd: 0))
+        st.nextPts += cast[int64](dur)
         continue
       let pktType = if body.len > 0: body[0] else: 0'u8
       if (pktType and 1) == 0:
@@ -357,14 +405,14 @@ proc openOgg*(data: seq[uint8]): OggReader =
   # Truncation: partial data or missing EOS is an error.
   for serial in order:
     let st = streams[serial]
-    if st.isVorbis and (st.hasPart or not st.seenEos):
+    if (st.isVorbis or st.isOpus) and (st.hasPart or not st.seenEos):
       raise decodeError("ogg: truncated stream")
   # Build tracks + trim tails.
   var tracks: seq[Track] = @[]
   var serials: seq[uint32] = @[]
   for serial in order:
     let st = streams[serial]
-    if not st.isVorbis or not st.hasParams:
+    if (not st.isVorbis and not st.isOpus) or not st.hasParams:
       continue
     var params = st.params
     var track = newTrack(serial, params)
@@ -390,7 +438,7 @@ proc openOgg*(data: seq[uint8]): OggReader =
       if streams[serial].unsupportedName.len > 0:
         raise unsupportedError("ogg: " & streams[serial].unsupportedName &
           " not supported")
-    raise decodeError("ogg: no vorbis stream")
+    raise decodeError("ogg: no vorbis or opus stream")
   result.tracks = tracks
   result.serials = serials
   result.packets = packetList
@@ -523,6 +571,9 @@ type
   OggMappedState = object
     serial*: uint32
     isVorbis*: bool
+    isOpus*: bool
+    opusSeen*: int
+    opusPreSkipRem*: uint64
     unsupportedName*: string
     params*: AudioCodecParameters
     hasParams*: bool
@@ -626,7 +677,12 @@ proc scanOggMapped*(src: MappedSource): tuple[tracks: seq[Track],
           st.bs0exp = ident.bs0exp
           st.bs1exp = ident.bs1exp
         elif detectOpus(scratch.toOpenArray()):
-          st.unsupportedName = "opus"
+          let (params, preSkip) = opusHeadParams(scratch.toSeq())
+          st.params = params
+          st.hasParams = true
+          st.isOpus = true
+          st.opusSeen = 1
+          st.opusPreSkipRem = preSkip
         elif detectFlac(scratch.toOpenArray()):
           st.unsupportedName = "flac"
         elif detectTheora(scratch.toOpenArray()):
@@ -634,7 +690,23 @@ proc scanOggMapped*(src: MappedSource): tuple[tracks: seq[Track],
         st.partSegs = @[]
         streams[pg.serial] = st
         continue
-      if not st.isVorbis:
+      if not st.isVorbis and not st.isOpus:
+        st.partSegs = @[]
+        streams[pg.serial] = st
+        continue
+      if st.isOpus:
+        if st.opusSeen == 1:
+          st.opusSeen = 2
+          if detectOpusTags(scratch.toOpenArray()):
+            st.partSegs = @[]
+            streams[pg.serial] = st
+            continue
+        let dur = opusAudioDur(scratch.toOpenArray())
+        let drop = min(st.opusPreSkipRem, dur)
+        st.opusPreSkipRem -= drop
+        packetList.add(OggSegPacket(trackSerial: pg.serial, segs: segs,
+          pts: st.nextPts, dur: dur, trimStart: drop, trimEnd: 0))
+        st.nextPts += cast[int64](dur)
         st.partSegs = @[]
         streams[pg.serial] = st
         continue
@@ -677,14 +749,15 @@ proc scanOggMapped*(src: MappedSource): tuple[tracks: seq[Track],
   # Truncation: partial data or missing EOS is an error.
   for serial in order:
     let st = streams[serial]
-    if st.isVorbis and (st.partSegs.len > 0 or not st.seenEos):
+    if (st.isVorbis or st.isOpus) and
+        (st.partSegs.len > 0 or not st.seenEos):
       raise decodeError("ogg: truncated stream")
   # Build tracks + trim tails.
   var tracks: seq[Track] = @[]
   var serials: seq[uint32] = @[]
   for serial in order:
     let st = streams[serial]
-    if not st.isVorbis or not st.hasParams:
+    if (not st.isVorbis and not st.isOpus) or not st.hasParams:
       continue
     var params = st.params
     var track = newTrack(serial, params)
@@ -710,7 +783,7 @@ proc scanOggMapped*(src: MappedSource): tuple[tracks: seq[Track],
       if streams[serial].unsupportedName.len > 0:
         raise unsupportedError("ogg: " & streams[serial].unsupportedName &
           " not supported")
-    raise decodeError("ogg: no vorbis stream")
+    raise decodeError("ogg: no vorbis or opus stream")
   var tp = initTable[uint32, seq[int]]()
   for i, p in packetList:
     tp.mgetOrPut(p.trackSerial, @[]).add(i)

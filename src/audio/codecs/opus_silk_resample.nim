@@ -11,8 +11,8 @@
 ## the reference implementation's rate matrix.
 ## Only `AudioError` escapes.
 
-import ./opus
-import ./opus_silk_synth
+import ./opus_types
+import ./opus_silk_fix
 import ./../errors
 
 const

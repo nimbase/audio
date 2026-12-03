@@ -3,6 +3,7 @@ import unittest
 
 import audio/audio
 import audio/codecs
+import audio/codecs/opus_types
 import audio/codecs/opus
 import audio/errors
 import audio/packet
@@ -434,8 +435,8 @@ suite "opus routing (RFC 6716 section 3.1 + 4.2.2)":
     for c in [0'u8, 1, 12, 16]:
       check not routeOpusFrame(opusTocFromByte((c shl 3))).lbrrBits
 
-suite "opus decoder stub":
-  test "empty packet is ekDecode, valid packet is ekUnsupported":
+suite "opus decoder":
+  test "empty packet is ekDecode, silk-only decodes, celt rejects":
     registerOpus()
     var params = forCodec(CodecOpus)
     params.sampleRate = some(48_000'u32)
@@ -447,11 +448,26 @@ suite "opus decoder stub":
       check false
     except AudioError as e:
       check e.kind == ekDecode
-    var valid = @[tocByte(31, true, 0)]
+    # Real SILK-only mono 20 ms frame: first audio packet of the NB
+    # fixture (TOC + 46 payload bytes, no demux needed here).
+    var valid = @[0x08'u8, 0x81, 0xA7, 0x34, 0x45, 0x45, 0x58, 0xAF,
+      0xBF, 0x99, 0x24, 0x63, 0xED, 0x20, 0x0F, 0xBB, 0x6C, 0x26,
+      0x3F, 0x5F, 0x30, 0x30, 0xA9, 0xA8, 0x01, 0x74, 0xC0, 0x23,
+      0xE1, 0x3F, 0x20, 0x7F, 0xAF, 0xA7, 0x0B, 0xDD, 0x34, 0x9F,
+      0x7D, 0xAE, 0x6D, 0x87, 0x4C, 0x24, 0x77, 0xF5, 0xD8]
+    var monoParams = forCodec(CodecOpus)
+    monoParams.sampleRate = some(48_000'u32)
+    monoParams.channels = some(positioned(PosFrontLeft))
+    var mdec = newOpusDecoder(monoParams)
+    let got = mdec.decodePacket(Packet(trackId: 0, data: valid))
+    check got.framesOf() == 960
+    check got.f32.planes.len == 1
+    # CELT-only packets stay unsupported.
+    var celt = @[tocByte(31, true, 0)]
     for i in 0 ..< 60:
-      valid.add(0x55)
+      celt.add(0x55)
     try:
-      discard dec.decodePacket(Packet(trackId: 0, data: valid))
+      discard dec.decodePacket(Packet(trackId: 0, data: celt))
       check false
     except AudioError as e:
       check e.kind == ekUnsupported
@@ -461,9 +477,10 @@ suite "opus decoder stub":
     params.extraData = headBytes(2)
     var dec = newOpusDecoder(params)
     check dec.codecParams().channels.get == ChStereo
-    check dec.preSkip.remaining == 0x0E80'u32
+    check dec.head.isSome
+    check dec.head.get.preSkip == 0x0E80'u16
     dec.reset()
-    check dec.preSkip.remaining == 0x0E80'u32
+    check dec.head.get.preSkip == 0x0E80'u16
 
   test "hostile head bytes only ever raise AudioError":
     var rng = 0x87654321'u32

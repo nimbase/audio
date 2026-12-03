@@ -15,7 +15,8 @@
 ## implementation notes bit-exactness is not required here).
 ## Only `AudioError` escapes.
 
-import ./opus
+import ./opus_types
+import ./opus_silk_fix
 import ./../errors
 
 proc interpPhaseSamples*(bw: OpusSilkBandwidth): int =
@@ -33,12 +34,76 @@ type
     prevW0Q13*: int32 ## Previous frame's `w0_Q13`.
     prevW1Q13*: int32 ## Previous frame's `w1_Q13`.
 
+  StereoUnmixStateI16* = object
+    ## Integer §4.2.8 history (the decode-path variant): two carried
+    ## mid samples, two carried side samples, previous Q13 weights.
+    sMid*: array[2, int16]
+    sSide*: array[2, int16]
+    predPrevQ13*: array[2, int32]
+
 proc resetStereoUnmix*(s: var StereoUnmixState) {.inline.} =
   ## Post-reset values: zero history and weights.
   s.midHist = [0'f32, 0]
   s.sideHist = 0
   s.prevW0Q13 = 0
   s.prevW1Q13 = 0
+
+proc resetStereoUnmixI16*(s: var StereoUnmixStateI16) {.inline.} =
+  s.sMid = [0'i16, 0]
+  s.sSide = [0'i16, 0]
+  s.predPrevQ13 = [0'i32, 0]
+
+proc unmixAt(x1: openArray[int16]; k: int; p0, p1: int32;
+    x2k1: int16): int16 {.inline.} =
+  ## One §4.2.8 prediction step (Q8 accumulation, Q8 output).
+  var sum = ((x1[k].int32 + x1[k + 2].int32 +
+    (x1[k + 1].int32 shl 1)) shl 9)
+  sum = smlawb(x2k1.int32 shl 8, sum, p0)
+  sum = smlawb(sum, x1[k + 1].int32 shl 11, p1)
+  sat16(rshiftRound(sum, 8))
+
+proc stereoMsToLrI16*(fsKhz: int; mid: openArray[int16];
+    side: openArray[int16]; hasSide: bool; w0Q13, w1Q13: int32;
+    s: var StereoUnmixStateI16;
+    left, right: var openArray[int16]) =
+  ## Integer §4.2.8 unmix (the decode-path variant): Q13 weight
+  ## interpolation over the first 8 ms, fixed-point prediction into
+  ## the side channel, sum/difference to L/R with the built-in
+  ## one-sample delay. `mid`/`side`/`left`/`right` all length `n`.
+  let n = mid.len
+  let interpLen = 8 * fsKhz
+  if n < interpLen or n < 2:
+    raise decodeError("opus: stereo frame too short")
+  if hasSide and side.len != n:
+    raise decodeError("opus: stereo channel length mismatch")
+  if left.len != n or right.len != n:
+    raise decodeError("opus: stereo output length mismatch")
+  var x1: array[322, int16]
+  var x2: array[322, int16]
+  x1[0] = s.sMid[0]; x1[1] = s.sMid[1]
+  x2[0] = s.sSide[0]; x2[1] = s.sSide[1]
+  for k in 0 ..< n:
+    x1[2 + k] = mid[k]
+    x2[2 + k] = if hasSide: side[k] else: 0
+  s.sMid = [x1[n], x1[n + 1]]
+  s.sSide = [x2[n], x2[n + 1]]
+  let denom = (1'i32 shl 16) div interpLen.int32
+  let d0 = rshiftRound(smulbb(w0Q13 -% s.predPrevQ13[0], denom), 16)
+  let d1 = rshiftRound(smulbb(w1Q13 -% s.predPrevQ13[1], denom), 16)
+  var p0 = s.predPrevQ13[0]
+  var p1 = s.predPrevQ13[1]
+  for k in 0 ..< interpLen:
+    p0 += d0
+    p1 += d1
+    x2[k + 1] = unmixAt(x1, k, p0, p1, x2[k + 1])
+  for k in interpLen ..< n:
+    x2[k + 1] = unmixAt(x1, k, w0Q13, w1Q13, x2[k + 1])
+  s.predPrevQ13 = [w0Q13, w1Q13]
+  for k in 0 ..< n:
+    let sum = x1[k + 1].int32 + x2[k + 1].int32
+    let diff = x1[k + 1].int32 - x2[k + 1].int32
+    left[k] = sat16(sum)
+    right[k] = sat16(diff)
 
 proc stereoMsToLr*(bw: OpusSilkBandwidth; mid: openArray[float32];
     side: openArray[float32]; hasSide: bool; w0Q13, w1Q13: int32;

@@ -1,6 +1,7 @@
 import std/options
 import unittest
 
+import audio/codecs/opus_types
 import audio/codecs/opus
 import audio/codecs/opus_range
 import audio/codecs/opus_silk_lsf

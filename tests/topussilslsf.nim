@@ -1,6 +1,7 @@
 import std/options
 import unittest
 
+import audio/codecs/opus_types
 import audio/codecs/opus
 import audio/codecs/opus_range
 import audio/codecs/opus_silk_lsf
@@ -60,6 +61,12 @@ suite "opus silk lsf stage-2 (RFC 6716 section 4.2.7.5.2)":
     # Out-of-range letters fall back to the saturating book.
     check stage2IcdfNbMb(9) == NbMbStage2IcdfH
     check stage2IcdfWb(9) == WbStage2IcdfP
+    # Table 21/22 (not 17/18) drive the Q8 weights: I1=17 pins.
+    check predWeightQ8(osbNb, 17, 0) == 179
+    check predWeightQ8(osbNb, 17, 1) == 138
+    check predWeightQ8(osbNb, 17, 4) == 92
+    check predWeightQ8(osbNb, 17, 5) == 149
+    check predWeightQ8(osbNb, 17, 8) == 92
 
   test "residual inverse pins":
     var zero: array[DLpcMax, int8]

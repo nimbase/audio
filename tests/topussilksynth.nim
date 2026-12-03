@@ -1,6 +1,8 @@
 import unittest
 
+import audio/codecs/opus_types
 import audio/codecs/opus
+import audio/codecs/opus_silk_fix
 import audio/codecs/opus_silk_frame
 import audio/codecs/opus_silk_lpc
 import audio/codecs/opus_silk_synth

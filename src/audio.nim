@@ -20,6 +20,7 @@ import ./audio/codecs/vorbis
 import ./audio/codecs/mpa
 import ./audio/codecs/mpaenc
 import ./audio/codecs/aac
+import ./audio/codecs/opus_types
 import ./audio/codecs/opus
 import ./audio/codecs/opus_range
 import ./audio/codecs/opus_silk_header
@@ -63,6 +64,7 @@ export vorbis
 export mpa
 export mpaenc
 export aac
+export opus_types
 export opus
 export opus_range
 export opus_silk_header

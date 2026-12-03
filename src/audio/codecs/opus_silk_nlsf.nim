@@ -8,7 +8,7 @@
 ## follow are later steps. Pure function; only `AudioError` escapes.
 
 import std/bitops
-import ./opus
+import ./opus_types
 import ./opus_silk_lsf
 import ./../errors
 

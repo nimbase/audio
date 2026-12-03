@@ -10,7 +10,7 @@
 ## weighting into `res_Q10[]`, which §4.2.7.5.3 consumes.
 ## Only `AudioError` escapes.
 
-import ./opus
+import ./opus_types
 import ./opus_range
 import ./../errors
 
@@ -225,13 +225,14 @@ proc stage2IcdfWb*(letter: uint8): array[9, uint8] {.inline.} =
 
 proc predWeightQ8*(bw: OpusSilkBandwidth; i1: uint8; k: int): int32 =
   ## Table 20 Q8 weight for coefficient `k`, via Table 21/22.
+  ## (Distinct from the Table 17/18 stage-2 codebook selector.)
   if bw == osbWb:
-    let row = WbStage2Select[i1.int]
+    let row = WbPredWeightSelect[i1.int]
     if k < 0 or k >= DLpcWb - 1:
       raise decodeError("opus: pred weight index out of range")
     (if row[k] == 0: WbPredWeightC[k] else: WbPredWeightD[k]).int32
   else:
-    let row = NbMbStage2Select[i1.int]
+    let row = NbMbPredWeightSelect[i1.int]
     if k < 0 or k >= DLpcNbMb - 1:
       raise decodeError("opus: pred weight index out of range")
     (if row[k] == 0: NbMbPredWeightA[k] else: NbMbPredWeightB[k]).int32

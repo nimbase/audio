@@ -12,8 +12,8 @@
 ## zeroes everything, so the final `a_Q12[]` is always stable.
 ## Only `AudioError` escapes.
 
-import std/bitops
-import ./opus
+import ./opus_types
+import ./opus_silk_fix
 import ./opus_silk_lsf
 import ./../errors
 
@@ -150,11 +150,6 @@ proc limitLpcRange*(a: var array[DLpcMax, int32]; dLpc: int) =
   if ((maxAbs + 16) shr 5) > 32767:
     for k in 0 ..< dLpc:
       a[k] = clamp(((a[k].int64 + 16) shr 5), -32768, 32767).int32 shl 5
-
-proc ilog64*(n: int64): int64 {.inline.} =
-  ## RFC §1.1.10 `ilog` over non-negative 64-bit (0 for n ≤ 0).
-  if n <= 0: 0
-  else: (64 - countLeadingZeroBits(n.uint64).int64)
 
 proc isLpcStable*(aQ12: array[DLpcMax, int32]; dLpc: int): bool =
   ## `silk_LPC_inverse_pred_gain_QA` (§4.2.7.5.8): DC check + Levinson.

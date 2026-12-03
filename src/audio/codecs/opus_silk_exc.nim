@@ -12,8 +12,7 @@
 ## top seed bit is set, `seed += raw (mod 2^32)`.
 ## Only `AudioError` escapes.
 
-import std/options
-import ./opus
+import ./opus_types
 import ./opus_silk_frame
 import ./opus_range
 import ./../errors
