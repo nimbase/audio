@@ -104,6 +104,98 @@ proc interleaveHadamard*(x: var openArray[float64]; n0, stride: int;
   for k in 0 ..< n:
     x[k] = tmp[k]
 
+const
+  PvqVNMax* = 352'u32
+  PvqVKMax* = 4096'u32
+  PvqVMax* = 0xFFFFFFFF'u64
+
+var pvqCodebookCache: seq[seq[uint32]] = @[]
+var pvqCodebookReady = false
+
+proc buildPvqCodebook() =
+  ## Fills `pvqCodebookCache` row by row from the §4.3.4.2 recurrence
+  ## (`V(N,0) = 1`; `V(N,K) = V(N-1,K) + V(N,K-1) + V(N-1,K-1)`),
+  ## stopping each row at the first value past `2^32 - 1`.
+  pvqCodebookCache = @[]
+  pvqCodebookCache.add(@[1'u32])
+  for n in 1 .. PvqVNMax.int:
+    var row: seq[uint32] = @[1'u32]
+    let prev = pvqCodebookCache[n - 1]
+    let prevAt = proc(k: int): uint64 =
+      if n == 1:
+        (if k == 0: 1'u64 else: 0'u64)
+      elif k < prev.len: prev[k].uint64
+      else: raise newException(ValueError, "past row end")
+    var k = 1
+    while k <= PvqVKMax.int:
+      var up, diag: uint64
+      try:
+        up = prevAt(k)
+        diag = prevAt(k - 1)
+      except ValueError:
+        break
+      let v = up + row[k - 1].uint64 + diag
+      if v > PvqVMax:
+        break
+      row.add(v.uint32)
+      inc k
+    pvqCodebookCache.add(row)
+  pvqCodebookReady = true
+
+proc pvqCodebookSize*(n, k: uint32): uint32 =
+  ## `V(N, K)` lattice-point count (§4.3.4.2).
+  if n > PvqVNMax:
+    raise decodeError("opus: PVQ dimension out of range")
+  if k > PvqVKMax:
+    raise decodeError("opus: PVQ pulse count out of range")
+  if k == 0:
+    return 1
+  if n == 0:
+    return 0
+  if not pvqCodebookReady:
+    buildPvqCodebook()
+  let row = pvqCodebookCache[n.int]
+  if k.int >= row.len:
+    raise decodeError("opus: PVQ codebook size overflows uint range")
+  row[k.int]
+
+proc decodePvqVector*(n, k, index: uint32): seq[int32] =
+  ## §4.3.4.2 five-step index → signed pulse vector recovery.
+  let size = pvqCodebookSize(n, k)
+  if index >= size:
+    raise decodeError("opus: PVQ index out of range")
+  result = newSeq[int32](n.int)
+  if n == 0:
+    return
+  var iv = index.uint64
+  var kCur = k
+  for j in 0'u32 ..< n:
+    let vLower = pvqCodebookSize(n - j - 1, kCur).uint64
+    let vUpper = pvqCodebookSize(n - j, kCur).uint64
+    var p = (vLower + vUpper) div 2
+    let sgn: int32 =
+      if iv < p: 1
+      else:
+        iv -= p
+        -1
+    let k0 = kCur
+    p -= vLower
+    while p > iv:
+      dec kCur
+      p -= pvqCodebookSize(n - j - 1, kCur).uint64
+    result[j.int] = sgn * (k0 - kCur).int32
+    iv -= p
+
+proc pvqL1Norm*(x: openArray[int32]): uint64 =
+  ## `sum |X[j]|`; conforming codewords satisfy `== K`.
+  for v in x:
+    result += abs(v.int64).uint64
+
+proc pvqL2NormSquared*(x: openArray[int32]): uint64 =
+  ## `sum X[j]^2` (caller applies `1/sqrt`).
+  for v in x:
+    result += (v.int64 * v.int64).uint64
+
 proc extractCollapseMask*(iy: openArray[int32]; blocks: int): uint32 =
   ## Collapse mask: bit `i` set when block `i` holds a nonzero entry
   ## (`blocks <= 1` always yields 1).

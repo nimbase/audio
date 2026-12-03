@@ -2,6 +2,7 @@ import std/math
 import unittest
 
 import audio/codecs/opus_celt_pvq
+import audio/errors
 
 suite "opus celt pvq helpers (RFC 6716 4.3.4)":
   test "tables pin":
@@ -67,6 +68,46 @@ suite "opus celt pvq helpers (RFC 6716 4.3.4)":
       deinterleaveHadamard(x, n0, stride, had)
       interleaveHadamard(x, n0, stride, had)
       check x == orig
+
+suite "opus celt pvq codebook (RFC 6716 4.3.4.2)":
+  test "codebook edge cases pins":
+    check pvqCodebookSize(0, 0) == 1
+    check pvqCodebookSize(5, 0) == 1
+    check pvqCodebookSize(0, 3) == 0
+    check pvqCodebookSize(1, 7) == 2
+    check pvqCodebookSize(4, 1) == 8
+    check pvqCodebookSize(2, 2) == 8 # V = 3+2+3 hand recurrence.
+    check pvqCodebookSize(3, 2) == 18 # cross-checked vs reference.
+    check decodePvqVector(2, 1, 0) == @[1'i32, 0]
+    check decodePvqVector(3, 2, 5) == @[0'i32, 2, 0]
+    check decodePvqVector(8, 4, 100) ==
+      @[2'i32, -2, 0, 0, 0, 0, 0, 0]
+    for (n, k) in [(353'u32, 0'u32), (0, 4097), (999, 999)]:
+      try:
+        discard pvqCodebookSize(n, k)
+        check false
+      except AudioError as e:
+        check e.kind == ekDecode
+
+  test "decode recovers L1 == K vectors":
+    for (n, k) in [(2'u32, 1'u32), (3, 2), (4, 3), (8, 2)]:
+      let size = pvqCodebookSize(n, k)
+      check size > 0
+      for idx in [0'u32, 1, size div 2, size - 1]:
+        let v = decodePvqVector(n, k, idx)
+        check v.len == n.int
+        check pvqL1Norm(v) == k.uint64
+        check pvqL2NormSquared(v) > 0
+    try:
+      discard decodePvqVector(3, 2, pvqCodebookSize(3, 2))
+      check false
+    except AudioError as e:
+      check e.kind == ekDecode
+
+  test "decode is deterministic":
+    let a = decodePvqVector(8, 4, 100)
+    check decodePvqVector(8, 4, 100) == a
+    check pvqL1Norm(a) == 4
 
   test "collapse mask flags nonzero blocks":
     check extractCollapseMask([1'i32, 0, 0, 0, 0, 0], 2) == 0b01'u32
