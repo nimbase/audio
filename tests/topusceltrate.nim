@@ -1,6 +1,8 @@
 import unittest
 
+import audio/codecs/opus_celt_alloc
 import audio/codecs/opus_celt_rate
+import audio/codecs/opus_range
 import audio/errors
 
 suite "opus celt rate allocation search (RFC 6716 4.3.3)":
@@ -91,3 +93,38 @@ suite "opus celt rate allocation search (RFC 6716 4.3.3)":
       default(array[21, int32]), cap, lo, hi)
     for b in 17 ..< 21:
       check b1[b] >= 0 and b2[b] >= 0
+
+  test "interp tail is bit-exact vs reference crate":
+    # Stereo 20 ms, trim 5, budget 8000 1/8-bits, zero boosts, fixed
+    # 64-byte range input. Full P/F/R vectors verified against the
+    # reference `compute_allocation_decode` (same bytes in, same
+    # vectors out).
+    var buf = newSeq[uint8](64)
+    for i in 0 ..< 64: buf[i] = i.uint8 * 37 + 11
+    var cap: array[21, int32]
+    for i in 0 ..< 21:
+      cap[i] = capForBandBits(3, true, i, 2, max(1'u32,
+        (bandWidth(i) shl 3).uint32)).int32
+    var offsets: array[21, int32]
+    let (thresh, _) = (allocThresholds(0, 21, 2, 3, 5).thresh, 0)
+    let (lo, hi) = coarseAllocBounds(0, 21, 2, 3, 5, offsets,
+      cap, 8000)
+    let (bits1, bits2, skip) = interpEndpoints(0, 21, 2, 3, 5,
+      offsets, cap, lo, hi)
+    var d = initOpusRangeDecoder(buf)
+    let a = interpTail(d, 0, 21, 2, 3, bits1, bits2, thresh,
+      cap, 8000, skip)
+    check a.codedBands == 16
+    check a.intensity == 6
+    check a.dualStereo
+    check a.balance == 0
+    check a.pvqBits[0 ..< 21] == [398'i32, 376, 370, 332, 314,
+      296, 278, 261, 499, 479, 443, 407, 751, 656, 590, 765,
+      0, 0, 0, 0, 0]
+    check a.fineBits[0 ..< 21] == [3'i32, 3, 2, 3, 2, 2, 2, 2,
+      3, 2, 2, 2, 3, 3, 2, 3, 1, 1, 1, 1, 1]
+    let expR = [true, true, false, true, false, false, false,
+      true, true, false, false, false, true, true, false, true,
+      false, false, false, false, false]
+    for k in 0 ..< 21:
+      check a.finePriority[k] == expR[k]

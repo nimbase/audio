@@ -1,15 +1,15 @@
-## Opus CELT rate allocation search — RFC 6716 §4.3.3 (pure half).
+## Opus CELT rate allocation — RFC 6716 §4.3.3.
 ##
 ## Exact integer arithmetic in 1/8-bit units (`BITRES = 3`): per-band
 ## no-PVQ thresholds, trim tilt offsets, the Table 57 coarse quality
-## bisection (`lo`/`hi`), and the interpolation endpoints
-## (`bits1`/`bits2` + skip-start detection). The range-reading
-## interpolation/skip/intensity tail lands in a later step; this half
-## is pure given (bands, channels, LM, trim, boost offsets, caps,
-## budget). Only `AudioError` escapes.
+## bisection (`lo`/`hi`), interpolation endpoints (`bits1`/`bits2` +
+## skip-start), and the interpolation tail (fraction bisection, skip
+## loop, intensity/dual decode, remaining spread, fine/PVQ split with
+## balance). Only `AudioError` escapes.
 
 import ./opus_celt_layout
 import ./opus_celt_alloc
+import ./opus_range
 import ./../errors
 
 const
@@ -124,3 +124,176 @@ proc interpEndpoints*(start, last, channels, lm, trim: int;
     result.bits2[j] = max(0'i32, b2 - b1)
     result.bits1[j] = b1
   result.skipStart = skipStart
+type
+  RateAllocation* = object
+    ## §4.3.3 allocation result for the coded range.
+    codedBands*: int
+    pvqBits*: array[21, int32]
+    fineBits*: array[21, int32]
+    finePriority*: array[21, bool]
+    intensity*: int
+    dualStereo*: bool
+    balance*: int32
+
+proc interpTail*(d: var OpusRangeDecoder; start, last, channels,
+    lm: int; bits1, bits2: array[21, int32];
+    thresh: array[21, int32]; cap: array[21, int32];
+    total: int32; skipStart: int): RateAllocation =
+  ## Interpolation fraction bisection, skip loop, intensity/dual
+  ## decode, remaining-bit spread, and the fine/PVQ split with
+  ## balance carry. `total` is the 1/8-bit budget entering this tail.
+  let s0 = max(start, 0)
+  let s1 = min(last, CeltNumBands)
+  let c = channels.int32
+  let stereo = if c > 1: 1'i32 else: 0'i32
+  let allocFloor = c shl BitRes
+  let logM = (lm.int32) shl BitRes
+  # Skip / intensity / dual-stereo reservations against the frame
+  # budget (the bisection and skip loop run on the reduced total).
+  var codedBands = s1
+  var skipRsv: int32 =
+    if total >= 1'i32 shl BitRes: 1'i32 shl BitRes else: 0
+  var intensityRsv: int32 = 0
+  var dualRsv: int32 = 0
+  var tot = total - skipRsv
+  if c == 2:
+    intensityRsv = log2Frac(s1 - s0).int32
+    if intensityRsv > tot:
+      intensityRsv = 0
+    else:
+      tot -= intensityRsv
+      dualRsv =
+        if tot >= 1'i32 shl BitRes: 1'i32 shl BitRes else: 0
+      tot -= dualRsv
+  # Fine-grained bisection of the interpolation fraction.
+  var loFrac = 0'i32
+  var hiFrac = 1'i32 shl AllocSteps
+  for _ in 0 ..< AllocSteps:
+    let mid = (loFrac + hiFrac) shr 1
+    var psum = 0'i32
+    var done = false
+    for j in countdown(s1 - 1, s0):
+      let tmp = bits1[j] + ((mid * bits2[j]) shr AllocSteps.int32)
+      if tmp >= thresh[j] or done:
+        done = true
+        psum += min(tmp, cap[j])
+      elif tmp >= allocFloor:
+        psum += allocFloor
+    if psum > tot:
+      hiFrac = mid
+    else:
+      loFrac = mid
+  var psum = 0'i32
+  var done = false
+  var bits: array[21, int32]
+  for j in countdown(s1 - 1, s0):
+    var tmp = bits1[j] + ((loFrac * bits2[j]) shr AllocSteps.int32)
+    if tmp < thresh[j] and not done:
+      tmp = if tmp >= allocFloor: allocFloor else: 0
+    else:
+      done = true
+    tmp = min(tmp, cap[j])
+    bits[j] = tmp
+    psum += tmp
+  # Skip loop, working backwards from the end.
+  codedBands = s1
+  while true:
+    let j = codedBands - 1
+    if j <= skipStart:
+      tot += skipRsv
+      break
+    var left = tot - psum
+    let codedWidth = bandEdge(codedBands) - bandEdge(s0)
+    let percoeff = left div codedWidth
+    left -= codedWidth * percoeff
+    let rem = max(0'i32, left - (bandEdge(j) - bandEdge(s0)))
+    let bandBins = bandEdge(codedBands) - bandEdge(j)
+    var bandBits = bits[j] + percoeff * bandBins + rem
+    if bandBits >= max(thresh[j], allocFloor + (1'i32 shl BitRes)):
+      if d.decBitLogp(1) == 1:
+        break
+      psum += 1'i32 shl BitRes
+      bandBits -= 1'i32 shl BitRes
+    psum -= bits[j] + intensityRsv
+    if intensityRsv > 0:
+      intensityRsv = log2Frac(j - s0).int32
+    psum += intensityRsv
+    if bandBits >= allocFloor:
+      psum += allocFloor
+      bits[j] = allocFloor
+    else:
+      bits[j] = 0
+    dec codedBands
+  # Intensity / dual-stereo parameters.
+  var intensity = 0
+  if intensityRsv > 0:
+    intensity = s0 + d.decUint((codedBands + 1 - s0).uint32).int
+  if intensity <= s0:
+    tot += dualRsv
+    dualRsv = 0
+  let dualStereo = dualRsv > 0 and d.decBitLogp(1) == 1
+  if d.hasError():
+    raise decodeError("opus: corrupt CELT allocation")
+  # Spread the remaining bits across the coded bands.
+  var left = tot - psum
+  let codedWidth = bandEdge(codedBands) - bandEdge(s0)
+  let percoeff = left div codedWidth
+  left -= codedWidth * percoeff
+  for j in s0 ..< codedBands:
+    bits[j] += percoeff * bandWidth(j)
+  for j in s0 ..< codedBands:
+    let tmp = min(left, bandWidth(j))
+    bits[j] += tmp
+    left -= tmp
+  # Fine/PVQ split with balance carry.
+  var ebits: array[21, int32]
+  var prio: array[21, bool]
+  var balance = 0'i32
+  for j in s0 ..< codedBands:
+    let n0 = bandWidth(j)
+    let n = n0 shl lm
+    bits[j] += balance
+    var excess: int32
+    if n > 1:
+      excess = max(0'i32, bits[j] - cap[j])
+      bits[j] -= excess
+      let den = c * n +
+        (if c == 2 and n > 2 and not dualStereo and
+          j < intensity: 1 else: 0)
+      let nclogN = den * (LogN400[j] + logM)
+      var offset = (nclogN shr 1) - den * FineOffset.int32
+      if n == 2:
+        offset += (den shl BitRes) shr 2
+      if bits[j] + offset < (den * 2) shl BitRes:
+        offset += nclogN shr 2
+      elif bits[j] + offset < (den * 3) shl BitRes:
+        offset += nclogN shr 3
+      ebits[j] = max(0'i32, (bits[j] + offset +
+        (den shl (BitRes - 1))) div (den shl BitRes))
+      if c * ebits[j] > bits[j] shr BitRes:
+        ebits[j] = bits[j] shr stereo shr BitRes
+      ebits[j] = min(ebits[j], MaxFineBits.int32)
+      prio[j] = ebits[j] * (den shl BitRes) >= bits[j] + offset
+      bits[j] -= (c * ebits[j]) shl BitRes
+    else:
+      excess = max(0'i32, bits[j] - (c shl BitRes))
+      bits[j] -= excess
+      ebits[j] = 0
+      prio[j] = true
+    if excess > 0:
+      let extraFine = min(excess shr (stereo + BitRes.int32),
+        MaxFineBits.int32 - ebits[j])
+      ebits[j] += extraFine
+      let extraBits = (extraFine * c) shl BitRes
+      prio[j] = extraBits >= excess - balance
+      excess -= extraBits
+    balance = excess
+  for j in codedBands ..< s1:
+    ebits[j] = bits[j] shr stereo shr BitRes
+    bits[j] = 0
+    prio[j] = ebits[j] < 1
+  if d.hasError():
+    raise decodeError("opus: corrupt CELT allocation")
+  RateAllocation(codedBands: codedBands, pvqBits: bits,
+    fineBits: ebits, finePriority: prio, intensity: intensity,
+    dualStereo: dualStereo, balance: balance)
