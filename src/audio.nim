@@ -46,6 +46,7 @@ import ./audio/codecs/opus_celt_header
 import ./audio/codecs/opus_celt_boost
 import ./audio/codecs/opus_celt_alloc
 import ./audio/codecs/opus_celt_rate
+import ./audio/codecs/opus_celt_pvq
 import ./audio/codecs/alac
 import ./audio/dsp
 import ./audio/formats/wav
@@ -100,6 +101,7 @@ export opus_celt_header
 export opus_celt_boost
 export opus_celt_alloc
 export opus_celt_rate
+export opus_celt_pvq
 export alac
 export dsp
 export wav
