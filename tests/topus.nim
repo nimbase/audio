@@ -390,6 +390,50 @@ suite "opus head (RFC 7845 section 5.1)":
     check consumePreSkip(ps, 960) == 540
     check consumePreSkip(ps, 960) == 0
 
+suite "opus routing (RFC 6716 section 3.1 + 4.2.2)":
+  test "silk-only configs route to silk with matching bandwidth":
+    let want: array[12, tuple[bw: OpusBandwidth, tenths: uint16,
+        sbw: OpusSilkBandwidth, n: int]] = [
+      (obNb, 100, osbNb, 1), (obNb, 200, osbNb, 1),
+      (obNb, 400, osbNb, 2), (obNb, 600, osbNb, 3),
+      (obMb, 100, osbMb, 1), (obMb, 200, osbMb, 1),
+      (obMb, 400, osbMb, 2), (obMb, 600, osbMb, 3),
+      (obWb, 100, osbWb, 1), (obWb, 200, osbWb, 1),
+      (obWb, 400, osbWb, 2), (obWb, 600, osbWb, 3)]
+    for c in 0 .. 11:
+      let t = opusTocFromByte((c.uint8 shl 3))
+      let r = routeOpusFrame(t)
+      check r.silkLayer and not r.celtLayer
+      check t.bandwidth == want[c].bw
+      check t.frameTenthsMs == want[c].tenths
+      check r.silkBandwidth == want[c].sbw
+      check r.silkFramesPerChannel == want[c].n
+      check r.totalSilkFrames(false) == want[c].n
+      check r.totalSilkFrames(true) == want[c].n * 2
+
+  test "hybrid pins silk to WB, carries both layers":
+    for c in [12'u8, 13, 14, 15]:
+      let t = opusTocFromByte((c shl 3))
+      let r = routeOpusFrame(t)
+      check r.silkLayer and r.celtLayer
+      check r.silkBandwidth == osbWb
+      check r.silkFramesPerChannel == 1
+      check not r.lbrrBits
+
+  test "celt-only carries no silk, no lbrr":
+    for c in 16'u8 .. 31'u8:
+      let t = opusTocFromByte((c shl 3))
+      let r = routeOpusFrame(t)
+      check (not r.silkLayer) and r.celtLayer
+      check r.totalSilkFrames(true) == 0
+      check not r.lbrrBits
+
+  test "lbrr gate fires only on 40 and 60 ms silk frames":
+    for c in [2'u8, 3, 6, 7, 10, 11]:
+      check routeOpusFrame(opusTocFromByte((c shl 3))).lbrrBits
+    for c in [0'u8, 1, 12, 16]:
+      check not routeOpusFrame(opusTocFromByte((c shl 3))).lbrrBits
+
 suite "opus decoder stub":
   test "empty packet is ekDecode, valid packet is ekUnsupported":
     registerOpus()

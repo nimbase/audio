@@ -344,10 +344,12 @@ if probeWav(bytes) == 255:
   - [ ] ALAC encoder
   - [ ] AIFF muxer
   - [ ] CAF muxer
-  - [ ] Pure-Nim Opus decoder (Step A landed: RFC 6716 §3.1/§3.2
-    TOC + frame packing, RFC 7845 §5.1/§5.1.1 OpusHead, stub decoder
-    with AudioError-only hostile gates in `tests/topus.nim`;
-    SILK/CELT layer decode next) + HE-AAC port
+  - [ ] Pure-Nim Opus decoder (Steps A–D landed: RFC 6716 §3.1/§3.2
+    TOC + frame packing, RFC 7845 §5.1/§5.1.1 OpusHead, §4.1 range
+    coder, §4 routing, §4.2.3/§4.2.4 SILK header bits; stub decoder
+    with AudioError-only hostile gates in `tests/topus.nim` +
+    `tests/topusrange.nim` + `tests/topussilkhead.nim`;
+    SILK/CELT frame bodies next) + HE-AAC port
     (fixture/matrix validation). Spec:
     [RFC 6716](https://tools.ietf.org/rfc/rfc6716.txt),
     [RFC 7845](https://tools.ietf.org/rfc/rfc7845.txt),

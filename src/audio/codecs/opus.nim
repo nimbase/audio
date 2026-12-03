@@ -481,6 +481,65 @@ proc opusChannelsToChannels*(n: int): Channels =
     if n in 9 .. 255: discrete(n)
     else: raise decodeError("opus: invalid channel count")
 
+# ---------------------------------------------------------- Routing ---
+
+type
+  OpusSilkBandwidth* = enum
+    ## Internal SILK-layer bandwidth (§4.2 runs at NB/MB/WB only).
+    osbNb
+    osbMb
+    osbWb
+
+  OpusRouting* = object
+    ## Per-frame §4 dispatch decision, derived purely from the TOC.
+    silkLayer*: bool ## SILK present (SILK-only or Hybrid).
+    celtLayer*: bool ## CELT present (Hybrid or CELT-only).
+    silkBandwidth*: OpusSilkBandwidth ## Valid when `silkLayer`.
+    silkFramesPerChannel*: int         ## §4.2.2 count, when `silkLayer`.
+    lbrrBits*: bool ## Possible §4.2.4 per-frame LBRR bytes (40/60 ms).
+
+proc silkFrameCount*(tenthsMs: uint16): int =
+  ## §4.2.2 SILK frames per Opus frame per channel (0 when the duration
+  ## only occurs in CELT-only configs).
+  case tenthsMs
+  of 100, 200: 1
+  of 400: 2
+  of 600: 3
+  else: 0
+
+proc routeOpusFrame*(toc: OpusToc): OpusRouting =
+  ## Answers the three §4 dispatch questions before the first
+  ## range-coded symbol: which layers run, the SILK internal bandwidth
+  ## (pinned to WB for Hybrid per §4.2), and the SILK frame count.
+  ## Total over every Table-2 triple.
+  let silk = toc.mode != omCeltOnly
+  let celt = toc.mode != omSilkOnly
+  var bw = osbWb
+  var n = 0
+  if silk:
+    bw =
+      if toc.mode == omHybrid: osbWb
+      else:
+        case toc.bandwidth
+        of obNb: osbNb
+        of obMb: osbMb
+        else: osbWb # SWB/FB never pair with SILK-only; safest pin.
+    n = silkFrameCount(toc.frameTenthsMs)
+    if n == 0:
+      n = 1 # Defensive: Table 2 always gives SILK 10+ ms.
+  OpusRouting(silkLayer: silk, celtLayer: celt, silkBandwidth: bw,
+    silkFramesPerChannel: n,
+    lbrrBits: silk and (toc.frameTenthsMs == 400 or
+      toc.frameTenthsMs == 600))
+
+proc channelCount*(r: OpusRouting; stereo: bool): int {.inline.} =
+  if stereo: 2 else: 1
+
+proc totalSilkFrames*(r: OpusRouting; stereo: bool): int {.inline.} =
+  ## Regular SILK frames across all channels (0 for CELT-only).
+  if not r.silkLayer: 0
+  else: r.silkFramesPerChannel * (if stereo: 2 else: 1)
+
 # ------------------------------------------------------------ Decoder ---
 
 type
