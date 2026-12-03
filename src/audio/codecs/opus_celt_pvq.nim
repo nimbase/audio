@@ -103,3 +103,46 @@ proc interleaveHadamard*(x: var openArray[float64]; n0, stride: int;
         tmp[j * stride + i] = x[i * n0 + j]
   for k in 0 ..< n:
     x[k] = tmp[k]
+
+proc extractCollapseMask*(iy: openArray[int32]; blocks: int): uint32 =
+  ## Collapse mask: bit `i` set when block `i` holds a nonzero entry
+  ## (`blocks <= 1` always yields 1).
+  if blocks <= 1:
+    return 1
+  let n0 = iy.len div blocks
+  for i in 0 ..< blocks:
+    for j in 0 ..< n0:
+      if iy[i * n0 + j] != 0:
+        result = result or (1'u32 shl i)
+        break
+
+proc renormaliseVector*(x: var openArray[float64]; gain: float64) =
+  ## Scales `x` to L2 norm `gain`.
+  var e = 1e-15
+  for v in x:
+    e += v * v
+  let g = gain / sqrt(e)
+  for v in x.mitems:
+    v *= g
+
+proc stereoMerge*(x, y: var openArray[float64]; mid: float64) =
+  ## Decode-side mid/side merge (in place: `x` → left, `y` → right).
+  var xp = 0.0
+  var side = 0.0
+  for k in 0 ..< min(x.len, y.len):
+    xp += x[k] * y[k]
+    side += y[k] * y[k]
+  xp *= mid
+  let el = mid * mid + side - 2 * xp
+  let er = mid * mid + side + 2 * xp
+  if er < 6e-4 or el < 6e-4:
+    for k in 0 ..< min(x.len, y.len):
+      y[k] = x[k]
+    return
+  let lgain = 1.0 / sqrt(el)
+  let rgain = 1.0 / sqrt(er)
+  for k in 0 ..< min(x.len, y.len):
+    let l = mid * x[k]
+    let r = y[k]
+    x[k] = lgain * (l - r)
+    y[k] = rgain * (l + r)

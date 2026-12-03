@@ -67,3 +67,26 @@ suite "opus celt pvq helpers (RFC 6716 4.3.4)":
       deinterleaveHadamard(x, n0, stride, had)
       interleaveHadamard(x, n0, stride, had)
       check x == orig
+
+  test "collapse mask flags nonzero blocks":
+    check extractCollapseMask([1'i32, 0, 0, 0, 0, 0], 2) == 0b01'u32
+    check extractCollapseMask([0'i32, 0, 0, 0, 2, 0], 2) == 0b10'u32
+    check extractCollapseMask([0'i32, 1, 0, 0, 2, 0], 2) == 0b11'u32
+    check extractCollapseMask([0'i32, 0], 1) == 1'u32
+    check extractCollapseMask([0'i32, 0, 0, 0], 4) == 0'u32
+
+  test "stereo merge is norm-aware":
+    # Degenerate side collapses right onto left.
+    var x = @[1.0, 0.0, 0.0]
+    var y = @[0.0, 0.0, 0.0]
+    stereoMerge(x, y, 1.0)
+    check y == x
+    # Deterministic rerun agrees.
+    var a = @[0.5, -0.25, 0.125, 0.0625]
+    var b = @[0.1, 0.2, -0.3, 0.4]
+    var a2 = a
+    var b2 = b
+    stereoMerge(a, b, 0.8)
+    stereoMerge(a2, b2, 0.8)
+    check a == a2
+    check b == b2
