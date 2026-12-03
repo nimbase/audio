@@ -1,6 +1,7 @@
 import unittest
 
 import audio/codecs/opus_celt_alloc
+import audio/codecs/opus_celt_pvq
 import audio/codecs/opus_celt_rate
 import audio/codecs/opus_range
 import audio/errors
@@ -94,8 +95,7 @@ suite "opus celt rate allocation search (RFC 6716 4.3.3)":
     for b in 17 ..< 21:
       check b1[b] >= 0 and b2[b] >= 0
 
-  test "interp tail is bit-exact vs reference crate":
-    # Stereo 20 ms, trim 5, budget 8000 1/8-bits, zero boosts, fixed
+  test "interp tail is bit-exact vs reference crate":    # Stereo 20 ms, trim 5, budget 8000 1/8-bits, zero boosts, fixed
     # 64-byte range input. Full P/F/R vectors verified against the
     # reference `compute_allocation_decode` (same bytes in, same
     # vectors out).
@@ -128,3 +128,65 @@ suite "opus celt rate allocation search (RFC 6716 4.3.3)":
       false, false, false, false, false]
     for k in 0 ..< 21:
       check a.finePriority[k] == expR[k]
+
+  test "pulse cache roundtrips and conversions pin":
+    check getPulses(0) == 0
+    check getPulses(7) == 7
+    check getPulses(8) == 8
+    check getPulses(15) == 15
+    check getPulses(16) == 16
+    check getPulses(17) == 18
+    check pulses2bits(5, 2, 0) == 0
+    check cacheRun(0, -1) == [] # sentinel row.
+    check cacheRun(0, 5) == [] # LM out of range.
+    check cacheRun(21, 3) == [] # band out of range.
+    # Exact-cost roundtrip over the whole surface: recovered cost is
+    # exact (flat runs may return a smaller q with identical cost).
+    for lm in -1 .. 3:
+      for band in 0 ..< 21:
+        let run = cacheRun(band, lm)
+        if run.len == 0:
+          continue
+        let maxK = run[0].int32
+        for q in 1 ..< maxK + 1:
+          # qbits index is 1-based inside the run slice.
+          if q.int >= run.len:
+            break
+          let cost = pulses2bits(band, lm, q)
+          let back = bits2pulses(band, lm, cost)
+          check pulses2bits(band, lm, back) == cost
+          check back <= q
+
+  test "allocation respects caps and budget":
+    var buf = newSeq[uint8](200)
+    for i in 0 ..< 200: buf[i] = 0x5A
+    var cap: array[21, int32]
+    for i in 0 ..< 21:
+      cap[i] = capForBandBits(3, false, i, 1, max(1'u32,
+        (bandWidth(i) shl 3).uint32)).int32
+    var offsets: array[21, int32]
+    let total = 200 * 64 - 8
+    let (thresh, _) = (allocThresholds(0, 21, 1, 3, 5).thresh, 0)
+    let (lo, hi) = coarseAllocBounds(0, 21, 1, 3, 5, offsets,
+      cap, total.int32)
+    let (bits1, bits2, skip) = interpEndpoints(0, 21, 1, 3, 5,
+      offsets, cap, lo, hi)
+    var d = initOpusRangeDecoder(buf)
+    let a = interpTail(d, 0, 21, 1, 3, bits1, bits2, thresh,
+      cap, total.int32, skip)
+    check a.codedBands > 0 and a.codedBands <= 21
+    var spent = a.balance
+    for j in 0 ..< a.codedBands:
+      check a.pvqBits[j] >= 0
+      check a.fineBits[j] >= 0
+      check a.fineBits[j] <= MaxFineBits.int32
+      spent += a.pvqBits[j] + (a.fineBits[j] shl BitRes)
+    check spent <= total.int32 + (1 shl BitRes)
+    check a.intensity == 0
+    check not a.dualStereo
+
+  test "computeQn sanity":
+    check computeQn(8, 100, 0, 1000, false) >= 1
+    let q1 = computeQn(8, 100, 0, 1000, false)
+    let q2 = computeQn(8, 200, 0, 1000, false)
+    check q2 >= q1 # more bits never lowers the level count.

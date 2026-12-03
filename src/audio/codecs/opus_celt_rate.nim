@@ -9,6 +9,7 @@
 
 import ./opus_celt_layout
 import ./opus_celt_alloc
+import ./opus_celt_pvq
 import ./opus_range
 import ./../errors
 
@@ -18,6 +19,39 @@ const
   AllocSteps* = 6
   FineOffset* = 21
   MaxFineBits* = 8
+
+  CacheIndexLen* = 105
+  CacheBitsLen* = 392
+  CacheIndexSentinel* = -1'i16
+  CacheMaxPulses* = 40'u8
+
+  CacheIndex50*: array[105, int16] = [
+    -1'i16, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 41, 41, 41, 82, 82, 123, 164, 200, 222,
+    0, 0, 0, 0, 0, 0, 0, 0, 41, 41, 41, 41, 123, 123, 123, 164, 164, 240, 266, 283, 295,
+    41, 41, 41, 41, 41, 41, 41, 41, 123, 123, 123, 123, 240, 240, 240, 266, 266, 305, 318, 328, 336,
+    123, 123, 123, 123, 123, 123, 123, 123, 240, 240, 240, 240, 305, 305, 305, 318, 318, 343, 351, 358, 364,
+    240, 240, 240, 240, 240, 240, 240, 240, 305, 305, 305, 305, 343, 343, 343, 351, 351, 370, 376, 382, 387]
+
+  CacheBits50*: array[392, uint8] = [
+    40'u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 40, 15, 23, 28, 31, 34, 36, 38, 39, 41, 42, 43, 44, 45, 46, 47,
+    47, 49, 50, 51, 52, 53, 54, 55, 55, 57, 58, 59, 60, 61, 62, 63, 63, 65, 66, 67, 68, 69, 70, 71,
+    71, 40, 20, 33, 41, 48, 53, 57, 61, 64, 66, 69, 71, 73, 75, 76, 78, 80, 82, 85, 87, 89, 91, 92,
+    94, 96, 98, 101, 103, 105, 107, 108, 110, 112, 114, 117, 119, 121, 123, 124, 126, 128, 40, 23,
+    39, 51, 60, 67, 73, 79, 83, 87, 91, 94, 97, 100, 102, 105, 107, 111, 115, 118, 121, 124, 126,
+    129, 131, 135, 139, 142, 145, 148, 150, 153, 155, 159, 163, 166, 169, 172, 174, 177, 179, 35,
+    28, 49, 65, 78, 89, 99, 107, 114, 120, 126, 132, 136, 141, 145, 149, 153, 159, 165, 171, 176,
+    180, 185, 189, 192, 199, 205, 211, 216, 220, 225, 229, 232, 239, 245, 251, 21, 33, 58, 79, 97,
+    112, 125, 137, 148, 157, 166, 174, 182, 189, 195, 201, 207, 217, 227, 235, 243, 251, 17, 35,
+    63, 86, 106, 123, 139, 152, 165, 177, 187, 197, 206, 214, 222, 230, 237, 250, 25, 31, 55, 75,
+    91, 105, 117, 128, 138, 146, 154, 161, 168, 174, 180, 185, 190, 200, 208, 215, 222, 229, 235,
+    240, 245, 255, 16, 36, 65, 89, 110, 128, 144, 159, 173, 185, 196, 207, 217, 226, 234, 242, 250,
+    11, 41, 74, 103, 128, 151, 172, 191, 209, 225, 241, 255, 9, 43, 79, 110, 138, 163, 186, 207,
+    227, 246, 12, 39, 71, 99, 123, 144, 164, 182, 198, 214, 228, 241, 253, 9, 44, 81, 113, 142,
+    168, 192, 214, 235, 255, 7, 49, 90, 127, 160, 191, 220, 247, 6, 51, 95, 134, 170, 203, 234, 7,
+    47, 87, 123, 155, 184, 212, 237, 6, 52, 97, 137, 174, 208, 240, 5, 57, 106, 151, 192, 231, 5,
+    59, 111, 158, 202, 243, 5, 55, 103, 147, 187, 224, 5, 60, 113, 161, 206, 248, 4, 65, 122, 175,
+    224, 4, 67, 127, 182, 234]
 
   LogN400*: array[21, int32] = [0'i32, 0, 0, 0, 0, 0, 0, 0, 8, 8,
     8, 8, 16, 16, 16, 21, 21, 24, 29, 34, 36]
@@ -46,6 +80,62 @@ proc log2Frac*(n: int): uint8 =
   if n < 0 or n >= Log2FracTable.len:
     raise decodeError("opus: CELT band count out of range")
   Log2FracTable[n]
+
+proc cacheRun*(band, lm: int): seq[uint8] =
+  ## Cost-curve run `[maxK, qbits[1..maxK]]` for (`band`, `lm`);
+  ## empty for sentinel tuples.
+  if band < 0 or band >= CeltNumBands or lm < -1 or lm > 3:
+    return @[]
+  let off = CacheIndex50[(lm + 1) * CeltNumBands + band]
+  if off < 0:
+    return @[]
+  let o = off.int
+  let maxK = CacheBits50[o].int
+  @(CacheBits50.toOpenArray(o, o + maxK))
+
+proc bits2pulses*(band, lm: int; bits: int32): int32 =
+  ## Pseudo-pulse count whose cached cost best matches `bits`.
+  let cache = cacheRun(band, lm)
+  if cache.len == 0:
+    return 0
+  var lo = 0'i32
+  var hi = cache[0].int32
+  let b = bits - 1
+  for _ in 0 ..< 6:
+    let mid = (lo + hi + 1) shr 1
+    if cache[mid].int32 >= b:
+      hi = mid
+    else:
+      lo = mid
+  let loCost = if lo == 0: -1'i32 else: cache[lo].int32
+  if b - loCost <= cache[hi].int32 - b: lo else: hi
+
+proc pulses2bits*(band, lm: int; pulses: int32): int32 =
+  ## Cached cost of `pulses` pseudo-pulses (0 is free).
+  let cache = cacheRun(band, lm)
+  if pulses == 0 or cache.len == 0:
+    0
+  else:
+    cache[pulses].int32 + 1
+
+proc getPulses*(i: int32): int32 =
+  ## Pseudo-pulse → pulse-count expansion.
+  if i < 8: i
+  else: (8 + (i and 7)) shl ((i shr 3) - 1)
+
+proc computeQn*(n, b, offset, pulseCap: int32; stereo: bool): int32 =
+  ## Split-angle quantization levels for the given budget.
+  var n2 = 2 * n - 1
+  if stereo and n == 2:
+    n2 -= 1
+  var qb = (b + n2 * offset) div n2
+  qb = min(qb, b - pulseCap - (4 shl BitRes))
+  qb = min(qb, 8 shl BitRes)
+  if qb < (1 shl BitRes) shr 1:
+    1
+  else:
+    let qn = (Exp2Table8[qb and 0x7] shr (14 - (qb shr BitRes)) + 1) shr 1 shl 1
+    qn
 
 proc allocThresholds*(start, last, channels, lm, trim: int): tuple[
     thresh: array[21, int32]; tilt: array[21, int32]] =
