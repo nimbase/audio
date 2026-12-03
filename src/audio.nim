@@ -38,6 +38,7 @@ import ./audio/codecs/opus_silk_stereo
 import ./audio/codecs/opus_silk_resample
 import ./audio/codecs/opus_celt_layout
 import ./audio/codecs/opus_celt_energy
+import ./audio/codecs/opus_celt_laplace
 import ./audio/codecs/alac
 import ./audio/dsp
 import ./audio/formats/wav
@@ -84,6 +85,7 @@ export opus_silk_stereo
 export opus_silk_resample
 export opus_celt_layout
 export opus_celt_energy
+export opus_celt_laplace
 export alac
 export dsp
 export wav

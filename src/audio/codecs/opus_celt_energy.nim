@@ -9,6 +9,8 @@
 ## is pure tables + state. Only `AudioError` escapes.
 
 import ./opus_celt_layout
+import ./opus_celt_laplace
+import ./opus_range
 import ./../errors
 
 const
@@ -80,6 +82,12 @@ type
     ## Cross-frame `E[b][l-1]` history (mean-removed).
     history*: array[CeltNumBands, float64]
 
+  CoarseEnergyFrame* = object
+    ## One frame's reconstructed coarse energy: per-band reported
+    ## log2 energy (mean baseline added) plus raw residuals.
+    reportedLog2*: seq[float64]
+    residuals*: seq[int32]
+
 proc eMean*(band: int): float64 =
   ## §4.3.2.1 `eMeans[b]` baseline in the log2 domain.
   if band < 0 or band >= CeltNumBands:
@@ -124,3 +132,36 @@ proc newCoarseEnergyState*(): CoarseEnergyState {.inline.} =
 
 proc resetCoarseEnergy*(s: var CoarseEnergyState) {.inline.} =
   s.history = default(array[CeltNumBands, float64])
+
+proc decodeCoarseFrame*(s: var CoarseEnergyState;
+    d: var OpusRangeDecoder; size: CeltFrameSize; intra: bool;
+    first, last: int): CoarseEnergyFrame =
+  ## Decodes one frame's coarse energy over coded bands
+  ## `first..<last` (ascending; Hybrid starts at 17), advancing the
+  ## history. `predFreq` opens at zero and carries
+  ## `(1 - beta) * R[b]` across bands.
+  let lm = size.ord
+  let mode = energyModeFromIntra(intra)
+  let coef = energyPredCoef(lm, mode)
+  let alpha = coef.alpha()
+  let beta = coef.beta()
+  let s0 = max(first, 0)
+  let s1 = min(last, CeltNumBands)
+  if s0 > s1:
+    raise decodeError("opus: CELT band range inverted")
+  var reported: seq[float64] = @[]
+  var resids: seq[int32] = @[]
+  var predFreq = 0.0
+  for band in s0 ..< s1:
+    let pair = eProbPair(lm, mode, band)
+    let q = ecLaplaceDecode(d, probToFs(pair.prob),
+      decayByteToQ14(pair.decay))
+    let r = q.float64
+    let recon = alpha * s.history[band] + (predFreq + r)
+    reported.add(recon + eMean(band))
+    resids.add(q)
+    s.history[band] = recon
+    predFreq += (1.0 - beta) * r
+  if d.hasError():
+    raise decodeError("opus: corrupt CELT coarse energy")
+  CoarseEnergyFrame(reportedLog2: reported, residuals: resids)
