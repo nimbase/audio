@@ -115,9 +115,10 @@ proc quantBand*(ctx: var QuantBandCtx; d: var OpusRangeDecoder;
       midHalf = n
   if split:
     var itheta = 0'i32
-    var qn = computeQn(n.int32, bV,
-      LogN400[band] + lmV.int32 * (1'i32 shl BitRes),
-      pulseCap(band, lmV), stereo)
+    let pc = pulseCap(band, lmV)
+    let off = (pc shr 1) -
+      (if stereo and n == 2: 16'i32 else: 4'i32)
+    var qn = computeQn(n.int32, bV, off, pc, stereo)
     if stereo and band >= ctx.intensity:
       qn = 1
     let tell = d.tellFrac().int32
@@ -227,21 +228,23 @@ proc quantBand*(ctx: var QuantBandCtx; d: var OpusRangeDecoder;
         else:
           delta = min(delta, delta + (n.int32 shl BitRes).float64 /
             float64(1 shl (5 - lmV)))
-      var mbits = max(0'i32, (bV - delta.int32) div 2)
+      var mbits = max(0'i32, min(bV, (bV - delta.int32) div 2))
       var sbits = bV - mbits
       ctx.remainingBits -= qalloc
       let nextLevel = if stereo: level else: level + 1
       let sideShift: uint32 = if stereo: 0 else: (b0.uint32 shr 1)
       if midHalf >= 0:
+        # NB: `n` may already be halved by the cache-run split above;
+        # the halves tile the ORIGINAL length `n0`.
         var xMidS = newSeq[float64](midHalf)
         for k in 0 ..< midHalf: xMidS[k] = x[k]
-        var xSideS = newSeq[float64](n - midHalf)
-        for k in 0 ..< n - midHalf: xSideS[k] = x[midHalf + k]
+        var xSideS = newSeq[float64](n0 - midHalf)
+        for k in 0 ..< n0 - midHalf: xSideS[k] = x[midHalf + k]
         var lbMidS = newSeq[float64](midHalf)
-        var lbSideS = newSeq[float64](n - midHalf)
+        var lbSideS = newSeq[float64](n0 - midHalf)
         for k in 0 ..< midHalf: lbMidS[k] =
           if hasLocal: lowbandLocal[k] else: 0.0
-        for k in 0 ..< n - midHalf: lbSideS[k] =
+        for k in 0 ..< n0 - midHalf: lbSideS[k] =
           if hasLocal: lowbandLocal[midHalf + k] else: 0.0
         let rebalance = ctx.remainingBits
         if mbits >= sbits:
@@ -267,7 +270,7 @@ proc quantBand*(ctx: var QuantBandCtx; d: var OpusRangeDecoder;
             blocksV, tfC, lbMidS, hasLocal, lmV, lowbandOut,
             false, nextLevel, gain * mid, fillV)
         for k in 0 ..< midHalf: x[k] = xMidS[k]
-        for k in 0 ..< n - midHalf: x[midHalf + k] = xSideS[k]
+        for k in 0 ..< n0 - midHalf: x[midHalf + k] = xSideS[k]
       else:
         let rebalance = ctx.remainingBits
         if mbits >= sbits:
