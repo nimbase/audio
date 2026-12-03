@@ -350,10 +350,14 @@ if probeWav(bytes) == 255:
     SILK frame header, §4.2.7.4 subframe gains + log2lin dequant,
     §4.2.7.5.2 LSF stage-2 + residual inverse, §4.2.7.5.3 NLSF recon,
     §4.2.7.5.4–5.5 stabilize + interp, §4.2.7.5.6–5.8 LPC + bandwidth
-    expansion, §4.2.7.6 LTP params, §4.2.7.7–8 LCG + excitation;
+    expansion, §4.2.7.6 LTP params, §4.2.7.7–8 LCG + excitation,
+    §4.2.7.9 synthesis core (bit-exact vs reference decode-core on
+    12 randomized cases x 2 reps), Table-5 frame walker, §4.2.8
+    stereo unmix (bit-exact, incl. the float32-literal op-order
+    rule), §4.2.9 resampler (bit-exact FNV rate-matrix pins);
     stub decoder with AudioError-only hostile gates in
-    `tests/topus*.nim` (12 suites);
-    SILK synthesis (LTP/LPC filters, stereo, resample) next) + HE-AAC port
+    `tests/topus*.nim` (17 suites);
+    demux wiring + first fixture decode next) + HE-AAC port
     (fixture/matrix validation). Spec:
     [RFC 6716](https://tools.ietf.org/rfc/rfc6716.txt),
     [RFC 7845](https://tools.ietf.org/rfc/rfc7845.txt),

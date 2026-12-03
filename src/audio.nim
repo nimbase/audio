@@ -31,6 +31,10 @@ import ./audio/codecs/opus_silk_nlsf2
 import ./audio/codecs/opus_silk_lpc
 import ./audio/codecs/opus_silk_ltp
 import ./audio/codecs/opus_silk_exc
+import ./audio/codecs/opus_silk_synth
+import ./audio/codecs/opus_silk_walk
+import ./audio/codecs/opus_silk_stereo
+import ./audio/codecs/opus_silk_resample
 import ./audio/codecs/alac
 import ./audio/dsp
 import ./audio/formats/wav
@@ -70,6 +74,10 @@ export opus_silk_nlsf2
 export opus_silk_lpc
 export opus_silk_ltp
 export opus_silk_exc
+export opus_silk_synth
+export opus_silk_walk
+export opus_silk_stereo
+export opus_silk_resample
 export alac
 export dsp
 export wav
