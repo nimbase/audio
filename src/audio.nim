@@ -41,6 +41,7 @@ import ./audio/codecs/opus_celt_energy
 import ./audio/codecs/opus_celt_laplace
 import ./audio/codecs/opus_celt_fine
 import ./audio/codecs/opus_celt_tf
+import ./audio/codecs/opus_celt_spread
 import ./audio/codecs/alac
 import ./audio/dsp
 import ./audio/formats/wav
@@ -90,6 +91,7 @@ export opus_celt_energy
 export opus_celt_laplace
 export opus_celt_fine
 export opus_celt_tf
+export opus_celt_spread
 export alac
 export dsp
 export wav
