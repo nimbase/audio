@@ -23,6 +23,9 @@ import ./audio/codecs/aac
 import ./audio/codecs/opus
 import ./audio/codecs/opus_range
 import ./audio/codecs/opus_silk_header
+import ./audio/codecs/opus_silk_frame
+import ./audio/codecs/opus_silk_gains
+import ./audio/codecs/opus_silk_lsf
 import ./audio/codecs/alac
 import ./audio/dsp
 import ./audio/formats/wav
@@ -54,6 +57,9 @@ export aac
 export opus
 export opus_range
 export opus_silk_header
+export opus_silk_frame
+export opus_silk_gains
+export opus_silk_lsf
 export alac
 export dsp
 export wav
