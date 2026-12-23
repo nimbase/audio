@@ -1,4 +1,5 @@
-## AAC-LC encoder (Step C): long-only content-coding signal path.
+## AAC-LC encoder (Steps C-D1): long-only content-coding signal path
+## with a per-frame rate loop.
 ##
 ## Ports the analysis choices of `oxideav-aac` (references/oxideav-aac,
 ## `encoder.rs`) in reduced form: sine-window forward MDCT over
@@ -8,13 +9,17 @@
 ## below audibility), cheapest-covering Table 4.95 books 1-11 with
 ## greedy same-book section merging, DPCM scalefactors on the Table
 ## 4.A.1 Huffman book, and §4.6.3.3 escape sequences for book 11.
+## Step D1 adds the reference gallop+bisect scalefactor-offset search:
+## the least offset in [-32, 192] whose raw block fits the per-frame
+## byte budget derived from `bitrateKbps` (hint carried across frames;
+## steady signals cost two passes).
 ##
 ## Deliberately deferred to later steps (see plans/next-steps.md):
-## rate loop (fixed sf offset 0 here), M/S + common_window joint coding
-## (a CPE carries `common_window = 0`, an independent ICS pair), TNS,
-## pulse, PNS, intensity, bandwidth cull, block switching (long-only
-## always). Every frame self-decodes through `decodeRawDataBlock` and
-## is `ffmpeg`-clean; digital silence still codes to exact zeros.
+## M/S + common_window joint coding (a CPE carries
+## `common_window = 0`, an independent ICS pair), TNS, pulse, PNS,
+## intensity, bandwidth cull, block switching (long-only always).
+## Every frame self-decodes through `decodeRawDataBlock` and is
+## `ffmpeg`-clean; digital silence still codes to exact zeros.
 ##
 ## Layering: this module assembles raw_data_blocks only; ADTS framing
 ## lives in `formats/aac.nim` (`encodeAacStream`).
@@ -31,11 +36,12 @@ type
   AacEncoderOptions* = object
     sampleRateHz*: uint32
     channels*: int ## 1 (SCE) or 2 (CPE, independent ICS pair).
-    bitrateKbps*: int ## Reserved for the Step D rate loop; must be > 0.
+    bitrateKbps*: int ## Target CBR bitrate; must be > 0.
 
   AacEncoder* = ref object
     opts*: AacEncoderOptions
     buf*: seq[int16] ## Buffered interleaved input.
+    sfHint*: int ## Previous frame's winning sf offset (rate search).
 
 const
   AacEncFrameLen* = 1024
@@ -46,6 +52,10 @@ const
   AacEncMaxQuant = 8191
   AacEncMaxSf = 255
   AacEncMaxSfDelta = 60
+  AacEncMinSfOffset = -32
+  AacEncMaxSfOffset = 192
+  AacEncAdtsHeaderBytes = 7
+  AacEncMinBudgetBytes = 16
 
 proc defaultAacEncoderOptions*(sampleRateHz: uint32; channels: int;
     bitrateKbps = 128): AacEncoderOptions =
@@ -371,6 +381,96 @@ proc encChannelBody(w: var BitWriter; spec: seq[float64];
       emitTuple(w, sec.cb, dim, xq.toOpenArray(k, k + dim - 1))
       k += dim
 
+# ---------------------------------------------------------- rate loop ---
+
+proc frameBudgetBytes*(e: AacEncoder): int =
+  ## Per-frame raw-block payload budget in bytes: `bitrate *
+  ## 1024 / sample_rate` bits less the 7-byte ADTS header, floored
+  ## at a minimum that always allows a syntactically valid frame.
+  let bits = (e.opts.bitrateKbps.int64 * 1000 * AacEncFrameLen) div
+    max(e.opts.sampleRateHz.int64, 1)
+  let bytes = (bits div 8).int
+  max(bytes - AacEncAdtsHeaderBytes, AacEncMinBudgetBytes)
+
+proc assembleRawBlock(e: AacEncoder; specs: seq[seq[float64]];
+    peak: float64; offset: int; bands: seq[int];
+    numSwb: int): seq[uint8] =
+  ## One raw_data_block at the given scalefactor offset (element id,
+  ## channel body(ies), ID_END, byte pad).
+  var w = newBitWriter()
+  if e.opts.channels == 1:
+    w.writeBits(0, 3) # ID_SCE
+    w.writeBits(0, 4) # instance tag
+    encChannelBody(w, specs[0], bands, numSwb, peak, offset)
+  else:
+    w.writeBits(1, 3) # ID_CPE
+    w.writeBits(0, 4) # instance tag
+    w.writeBit(false) # common_window = 0: independent ICS pair
+    encChannelBody(w, specs[0], bands, numSwb, peak, offset)
+    encChannelBody(w, specs[1], bands, numSwb, peak, offset)
+  w.writeBits(7, 3) # ID_END
+  w.flush() # zero-pads to the byte
+  w.toBytes()
+
+proc searchOffset(e: AacEncoder; specs: seq[seq[float64]];
+    peak: float64; budget: int; bands: seq[int];
+    numSwb: int): tuple[offset: int, blk: seq[uint8]] =
+  ## Least scalefactor offset whose block fits `budget`, found from
+  ## the previous frame's hint by galloping in doubling steps until
+  ## bracketed, then bisecting (mirrors the reference `search_offset`;
+  ## bits fall monotonically as the offset rises).
+  template assemble(off: int): (bool, seq[uint8]) =
+    let blk = e.assembleRawBlock(specs, peak, off, bands, numSwb)
+    (blk.len <= budget, blk)
+  let start = clamp(e.sfHint, AacEncMinSfOffset, AacEncMaxSfOffset)
+  var fitOff = 0
+  var fitBlk: seq[uint8] = @[]
+  var hasFit = false
+  var failOff = 0
+  var failBlk: seq[uint8] = @[]
+  var hasFail = false
+  let (fits0, blk0) = assemble(start)
+  if fits0:
+    fitOff = start; fitBlk = blk0; hasFit = true
+  else:
+    failOff = start; failBlk = blk0; hasFail = true
+  var step = 1
+  if fits0:
+    while true:
+      if fitOff <= AacEncMinSfOffset:
+        break
+      let probe = max(fitOff - step, AacEncMinSfOffset)
+      let (ok, blk) = assemble(probe)
+      if ok:
+        fitOff = probe; fitBlk = blk
+        step *= 2
+      else:
+        failOff = probe; failBlk = blk; hasFail = true
+        break
+  else:
+    while true:
+      if failOff >= AacEncMaxSfOffset:
+        break
+      let probe = min(failOff + step, AacEncMaxSfOffset)
+      let (ok, blk) = assemble(probe)
+      if ok:
+        fitOff = probe; fitBlk = blk; hasFit = true
+        break
+      else:
+        failOff = probe; failBlk = blk
+        step *= 2
+  while hasFit and hasFail and fitOff - failOff > 1:
+    let mid = failOff + (fitOff - failOff) div 2
+    let (ok, blk) = assemble(mid)
+    if ok:
+      fitOff = mid; fitBlk = blk
+    else:
+      failOff = mid; failBlk = blk
+  if hasFit:
+    (offset: fitOff, blk: fitBlk)
+  else:
+    (offset: failOff, blk: failBlk)
+
 # -------------------------------------------------------------- driver ---
 
 proc finishEncoder*(e: AacEncoder): seq[seq[uint8]] =
@@ -420,20 +520,10 @@ proc finishEncoder*(e: AacEncoder): seq[seq[uint8]] =
     for c in 0 ..< ch:
       for v in specs[c]:
         peak = max(peak, abs(v))
-    var w = newBitWriter()
-    if ch == 1:
-      w.writeBits(0, 3) # ID_SCE
-      w.writeBits(0, 4) # instance tag
-      encChannelBody(w, specs[0], bands, numSwb, peak, 0)
-    else:
-      w.writeBits(1, 3) # ID_CPE
-      w.writeBits(0, 4) # instance tag
-      w.writeBit(false) # common_window = 0: independent ICS pair
-      encChannelBody(w, specs[0], bands, numSwb, peak, 0)
-      encChannelBody(w, specs[1], bands, numSwb, peak, 0)
-    w.writeBits(7, 3) # ID_END
-    w.flush() # zero-pads to the byte
-    result.add(w.toBytes())
+    let (offset, blk) = e.searchOffset(specs, peak,
+      e.frameBudgetBytes(), bands, numSwb)
+    e.sfHint = offset
+    result.add(blk)
     if h < nHops:
       for c in 0 ..< ch:
         for i in 0 ..< 1024:

@@ -534,7 +534,11 @@ suite "aac encoder signal path":
         let d = got[c][1024 + i].float64 - a
         se += d * d
         sig += a * a
-        maxErr = max(maxErr, abs(d))
+        # The last 16 samples reconstruct through the budget-limited
+        # flush frame (rate loop Step D1); gate maxErr on the
+        # interior and let whole-signal SNR cover the tail.
+        if i < n - 16:
+          maxErr = max(maxErr, abs(d))
     (10.0 * log10(sig / max(se, 1e-18)), maxErr)
 
   test "silence codes to exact zeros, hops plus flush":
@@ -565,6 +569,47 @@ suite "aac encoder signal path":
     let (snr, maxErr) = snrAfterPriming(bytes, 4 * 1024, 2, true)
     echo "aac stereo tone snr=", snr, " maxErr=", maxErr
     check snr > 30.0
+    check maxErr < 0.05
+
+  test "rate loop holds the 128k budget on noise":
+    # Deterministic white noise is the worst case for the old
+    # fixed-offset path (it emitted ~5x budget). Every ADTS payload
+    # must now fit the per-frame budget, and the stream must spend
+    # most of it.
+    let n = 16 * 1024
+    var buf = newAudioSamples(sfS16, newAudioSpec(44_100, ChStereo), n)
+    var rng = 0x9E3779B9'u32
+    for i in 0 ..< n:
+      for c in 0 ..< 2:
+        rng = rng * 1664525'u32 + 1013904223'u32
+        buf.s16.planes[c][i] = ((rng shr 17).int16)
+    buf.s16.numFrames = n
+    let bytes = encodeAacStream(buf, defaultAacEncoderOptions(44_100, 2))
+    check probeAac(bytes) == 255
+    let e = newAacEncoder(defaultAacEncoderOptions(44_100, 2))
+    let budget = e.frameBudgetBytes()
+    var off = 0
+    var frames = 0
+    var payload = 0
+    while off < bytes.len:
+      let h = aacfmt.parseAdtsHeader(bytes, off)
+      check h.frameLen - 7 <= budget
+      check h.frameLen - 7 >= budget * 3 div 4
+      payload += h.frameLen - 7
+      off += h.frameLen
+      inc frames
+    check frames == n div 1024 + 1
+    check payload <= frames * budget
+
+  test "rate loop fills a quiet tone budget without blowing up":
+    # A pure tone at 128k mono has budget to spare: the offset
+    # search refines until the frame is nearly full, and the
+    # roundtrip stays well above the SNR gate.
+    let bytes = encodeAacStream(toneS16(4 * 1024, false),
+      defaultAacEncoderOptions(44_100, 1))
+    let (snr, maxErr) = snrAfterPriming(bytes, 4 * 1024, 1, false)
+    echo "aac mono tone rate-loop snr=", snr, " maxErr=", maxErr
+    check snr > 40.0
     check maxErr < 0.05
 
   test "tail pads to 1024, self-decodes":

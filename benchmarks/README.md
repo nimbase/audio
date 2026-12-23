@@ -88,8 +88,8 @@ Encode, 44.1 kHz stereo (time spent per cell):
 | FLAC      | noise 1 s| 1.0 s | 0.50 s      | 165796 | exact-frames       | 5.6MiB  |
 | MP3 128k  | sine 2 s | 2.0 s | 0.17 s      | 33017  | 78.5 dB            | 7.7MiB  |
 | MP3 128k  | noise 1 s| 1.0 s | 0.34 s      | 17135  | 14.6 dB            | 7.8MiB  |
-| AAC 128k  | sine 1 s | 1.0 s | 1.11 s      | 5432   | 47.6 dB            | 7.8MiB  |
-| AAC 128k  | noise 1 s| 1.0 s | 1.11 s      | 85218  | 47.0 dB            | 9.0MiB  |
+| AAC 128k  | sine 1 s | 1.0 s | 1.11 s      | 9973   | 68.7 dB            | 7.9MiB  |
+| AAC 128k  | noise 1 s| 1.0 s | 1.25 s      | 14993  | 13.8 dB            | 9.0MiB  |
 
 Decode (time spent per cell):
 
@@ -116,9 +116,10 @@ Conclusion:
   AAC (1.11 s per 1 s, direct-form MDCT): the one remaining
   pinned optimization target. MP3 noise went from 10 s to
   0.34 s across the two fixes.
-- Quality is near-transparent on tones (MP3 78.5 dB, AAC 47.6 dB)
-  and solid on noise (MP3 14.6 dB on budget; AAC 47 dB at 5x the
-  128k budget — no rate loop yet, Step D work).
+- Quality is near-transparent on tones (MP3 78.5 dB, AAC 68.7 dB)
+  and solid on noise (MP3 14.6 dB, AAC 13.8 dB, both on the 128k
+  budget since the AAC rate loop landed in Step D1; before it AAC
+  noise emitted 85218 B at 47 dB, ~5x over budget).
 - Decoders take 0.1–11 ms per file.
 - Memory is flat: the whole suite peaks at 12.5 MiB, encoders add
   low single-digit MB each.
