@@ -317,6 +317,14 @@ if probeWav(bytes) == 255:
 
 ## Roadmap
 
+> [!NOTE]
+> Checkpoint: Opus CELT-only decode and AAC encoder Steps D1-D3
+> (rate loop, M/S `common_window`, TNS) have landed — see the
+> checked-off entries below and the "Later" notes on what remains.
+> Next up: Opus Hybrid decode, AAC encoder Step E (block
+> switching), and the smaller completeness items (WavPack stub,
+> AIFF/CAF streaming + muxers).
+
 - [x] Repo, MPL-2.0 license, core (`errors`, `units`, `audio`, `io`, `packet`, `codecs`, `formats`, `metadata`)
 - [x] PCM (20 variants + A-law/mu-law) and WAV (demuxer + muxer)
 - [x] ADPCM (MS, IMA-WAV, IMA-QT) decoders + encoders
