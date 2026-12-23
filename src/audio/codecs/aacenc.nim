@@ -14,10 +14,26 @@
 ## byte budget derived from `bitrateKbps` (hint carried across frames;
 ## steady signals cost two passes).
 ##
+## Step D2 adds M/S joint coding: a CPE always carries
+## `common_window = 1` with one shared `ics_info`; per-band M/S is
+## decided by the reference energy rule (`min(e_m, e_s) <= e_lr/8`)
+## and signalled via `ms_mask_present` (0 none / 1 per-band mask /
+## 2 all). Coding spectra are `(m, s) = ((l+r)/2, (l-r)/2)` on
+## flagged bands, the exact inverse of the decoder's de-matrix.
+##
+## Step D3 adds TNS (§4.6.9): per channel, a time-domain flatness
+## gate (16-subblock energy ratio over `[hist | cur]`) opens only
+## on transient windows; Levinson-Durbin on the spectral
+## autocorrelation decides activation (prediction gain >= 1.4,
+## PARCOR trim 0.1, order cap 8). PARCORs are quantised to the
+## 4-bit wire grid first, the LPC is re-derived from the wire
+## values exactly as the decoder steps it up, and the all-zero
+## analysis filter runs before M/S + quantisation, so decoder
+## synthesis is the exact inverse.
+##
 ## Deliberately deferred to later steps (see plans/next-steps.md):
-## M/S + common_window joint coding (a CPE carries
-## `common_window = 0`, an independent ICS pair), TNS, pulse, PNS,
-## intensity, bandwidth cull, block switching (long-only always).
+## pulse, PNS, intensity, bandwidth cull, block switching
+## (long-only always).
 ## Every frame self-decodes through `decodeRawDataBlock` and is
 ## `ffmpeg`-clean; digital silence still codes to exact zeros.
 ##
@@ -26,6 +42,7 @@
 
 import std/math
 import std/options
+import std/sequtils
 
 import ./aac
 import ./aac_tables
@@ -271,11 +288,166 @@ proc encForwardMdct*(time: openArray[float64]): seq[float64] =
 
 # ------------------------------------------------------ channel body ---
 
+type
+  AacTnsWire* = object
+    ## One channel's §4.6.9 wire record (long, upward, 4-bit grid).
+    present*: bool
+    order*: int
+    coef*: seq[int] ## Signed wire ints in [-8, 7] (4-bit fields).
+
+# --------------------------------------------------------------- TNS ---
+
+const
+  AacTnsMaxOrder = 8
+  AacTnsGainMin = 1.4
+  AacTnsCoefTrim = 0.1
+  AacTnsTemporalRatio = 3.0
+  AacTnsTemporalFloor = 128.0 * 90.0 * 90.0
+
+proc tnsTemporalPermit(hist: openArray[float64];
+    pcm: seq[float64]; hopStart: int): bool =
+  ## §4.6.9.1 temporal gate: the 2048-sample `[hist | cur]` region's
+  ## 16 subblock energies must be strongly non-flat (max > 3*mean)
+  ## above the silence floor.
+  var mean = 0.0
+  var hi = 0.0
+  for j in 0 ..< 16:
+    var e = 0.0
+    for m in 0 ..< 128:
+      let i = j * 128 + m
+      let v =
+        if i < 1024: hist[i]
+        elif hopStart >= 0 and hopStart + (i - 1024) < pcm.len:
+          pcm[hopStart + (i - 1024)]
+        else: 0.0
+      e += v * v
+    mean += e
+    hi = max(hi, e)
+  mean /= 16.0
+  mean > AacTnsTemporalFloor and hi > AacTnsTemporalRatio * mean
+
+proc tnsAutocorr(region: openArray[float64]; maxLag: int): seq[float64] =
+  ## `r[lag] = sum_i x[i] * x[i+lag]` for `lag = 0..=maxLag`.
+  let n = region.len
+  let lags = min(maxLag, n - 1)
+  result = newSeq[float64](lags + 1)
+  for lag in 0 .. lags:
+    var acc = 0.0
+    for i in 0 ..< n - lag:
+      acc += region[i] * region[i + lag]
+    result[lag] = acc
+
+proc tnsLevinson(r: seq[float64];
+    maxOrder: int): tuple[k: seq[float64], err: float64] =
+  ## Levinson-Durbin: PARCOR reflection coefficients + final
+  ## prediction error. Step-up update mirrors the decoder's
+  ## §4.6.9.3 procedure so `k` reproduces this exact predictor.
+  var err = r[0]
+  if err <= 0.0:
+    return (k: @[], err: err)
+  let order = min(maxOrder, r.len - 1)
+  var a = newSeq[float64](order + 1)
+  a[0] = 1.0
+  var b = newSeq[float64](order + 1)
+  var kOut: seq[float64] = @[]
+  for m in 1 .. order:
+    var acc = r[m]
+    for i in 1 ..< m:
+      acc += a[i] * r[m - i]
+    let k = -acc / err
+    if k != k or abs(k) >= 1.0:
+      break
+    for i in 1 ..< m:
+      b[i] = a[i] + k * a[m - i]
+    for i in 1 ..< m:
+      a[i] = b[i]
+    a[m] = k
+    kOut.add(k)
+    err *= 1.0 - k * k
+    if err <= 0.0:
+      break
+  (k: kOut, err: err)
+
+proc tnsDecide(region: openArray[float64]; maxOrder: int): seq[float64] =
+  ## PARCOR decision for one window region; empty when prediction
+  ## gain < 1.4 or trimming leaves no taps.
+  if region.len < 2 * max(maxOrder, 1):
+    return @[]
+  let r = tnsAutocorr(region, maxOrder)
+  if r[0] <= 0.0:
+    return @[]
+  let (parcor0, err) = tnsLevinson(r, maxOrder)
+  if parcor0.len == 0 or err <= 0.0:
+    return @[]
+  if r[0] / err < AacTnsGainMin:
+    return @[]
+  result = parcor0
+  while result.len > 0 and abs(result[^1]) < AacTnsCoefTrim:
+    result.setLen(result.len - 1)
+
+proc tnsEncodeCoef4(parcor: openArray[float64]): seq[int] =
+  ## PARCOR → signed 4-bit wire ints (coef_res grid, §4.6.9.3
+  ## inverse of the decoder's dequantiser; NINT rounding, clamped).
+  let iqfac = (8.0 - 0.5) / (PI / 2.0)
+  let iqfacM = (8.0 + 0.5) / (PI / 2.0)
+  result = newSeq[int](parcor.len)
+  for i, v in parcor:
+    let scale = if v >= 0.0: iqfac else: iqfacM
+    let clamped = clamp(round(arcsin(clamp(v, -1.0, 1.0)) * scale), -8.0, 7.0)
+    result[i] = clamped.int
+
+proc tnsLpcFromWire(coef: openArray[int]): seq[float64] =
+  ## Dequantise wire ints and step up to LPC taps `a[1..order]`
+  ## (float64 mirror of the decoder's float32 step-up).
+  let iqfac = (8.0 - 0.5) / (PI / 2.0)
+  let iqfacM = (8.0 + 0.5) / (PI / 2.0)
+  let order = coef.len
+  var tmp = newSeq[float64](order)
+  for i, cv in coef:
+    tmp[i] = if cv >= 0: sin(cv.float64 / iqfac)
+             else: sin(cv.float64 / iqfacM)
+  result = newSeq[float64](order)
+  var b = newSeq[float64](order + 1)
+  for m in 1 .. order:
+    for i in 1 ..< m:
+      b[i] = result[i - 1] + tmp[m - 1] * result[m - i - 1]
+    for i in 0 ..< m - 1:
+      result[i] = b[i + 1]
+    result[m - 1] = tmp[m - 1]
+
+proc tnsAnalyse(spec: var seq[float64]; hist: openArray[float64];
+    pcm: seq[float64]; hopStart: int; endBin: int): AacTnsWire =
+  ## Decides TNS for one channel spectrum and, on activation,
+  ## filters `spec[0..<endBin]` with the all-zero analysis filter
+  ## derived from the wire values (exact decoder inverse). Returns
+  ## the wire record to emit (absent when the gate stays closed).
+  if endBin <= 0 or not tnsTemporalPermit(hist, pcm, hopStart):
+    return AacTnsWire()
+  let parcor = tnsDecide(spec.toOpenArray(0, endBin - 1), AacTnsMaxOrder)
+  if parcor.len == 0:
+    return AacTnsWire()
+  let wire = tnsEncodeCoef4(parcor)
+  if wire.len == 0:
+    return AacTnsWire()
+  let lpc = tnsLpcFromWire(wire)
+  var orig = newSeq[float64](endBin)
+  for i in 0 ..< endBin:
+    orig[i] = spec[i]
+  for i in 0 ..< endBin:
+    var acc = orig[i]
+    for j in 0 ..< min(lpc.len, i):
+      acc += lpc[j] * orig[i - j - 1]
+    spec[i] = acc
+  AacTnsWire(present: true, order: wire.len, coef: wire)
+
 proc encChannelBody(w: var BitWriter; spec: seq[float64];
-    bands: seq[int]; numSwb: int; framePeak: float64; sfOffset: int) =
-  ## Quantizes one 1024-line long spectrum and emits a complete
-  ## `individual_channel_stream(0)` (global_gain, inline ics_info,
-  ## section + scalefactor data, no tools, spectral data).
+    bands: seq[int]; numSwb: int; framePeak: float64; sfOffset: int;
+    withIcsInfo: bool; tns: AacTnsWire) =
+  ## Quantizes one 1024-line long spectrum and emits an
+  ## `individual_channel_stream`: global_gain, inline ics_info when
+  ## `withIcsInfo` (SCE / independent CPE; a common_window pair
+  ## writes one shared ics_info in the element header instead),
+  ## section + scalefactor data, no tools, spectral data.
   let n = spec.len
   var xq = newSeq[int](n)
   var sfbCb = newSeq[int](numSwb) # 0 = ZERO_HCB: silent band
@@ -345,11 +517,12 @@ proc encChannelBody(w: var BitWriter; spec: seq[float64];
       globalGain = sfs[sfb]
       break
   w.writeBits(globalGain.uint32, 8)
-  w.writeBit(false) # ics reserved
-  w.writeBits(0, 2) # ONLY_LONG_SEQUENCE
-  w.writeBit(false) # sine window
-  w.writeBits(numSwb.uint32, 6) # max_sfb: full long table
-  w.writeBit(false) # no predictor data
+  if withIcsInfo:
+    w.writeBit(false) # ics reserved
+    w.writeBits(0, 2) # ONLY_LONG_SEQUENCE
+    w.writeBit(false) # sine window
+    w.writeBits(numSwb.uint32, 6) # max_sfb: full long table
+    w.writeBit(false) # no predictor data
   for sec in sections: # section_data, long runs (esc 31, 5-bit fields)
     w.writeBits(sec.cb.uint32, 4)
     var len = sec.stop - sec.start
@@ -368,7 +541,20 @@ proc encChannelBody(w: var BitWriter; spec: seq[float64];
       raise decodeError("aacenc: scalefactor delta out of range")
     w.writeBits(AacScfCodes[idx], AacScfLens[idx].int)
   w.writeBit(false) # no pulse data
-  w.writeBit(false) # no TNS data
+  if tns.present:
+    # tns_data(): one long window, one upward filter, 4-bit grid.
+    w.writeBit(true)
+    w.writeBits(1, 2) # n_filt
+    w.writeBit(true) # coef_res (4-bit)
+    w.writeBits(numSwb.uint32, 6) # length (bands)
+    w.writeBits(tns.order.uint32, 5)
+    if tns.order > 0:
+      w.writeBit(false) # direction: upward
+      w.writeBit(false) # coef_compress: off
+      for cv in tns.coef:
+        w.writeBits((cv and 0xF).uint32, 4)
+  else:
+    w.writeBit(false) # no TNS data
   w.writeBit(false) # no gain control data
   for sec in sections: # spectral_data
     if sec.cb == 0:
@@ -392,35 +578,92 @@ proc frameBudgetBytes*(e: AacEncoder): int =
   let bytes = (bits div 8).int
   max(bytes - AacEncAdtsHeaderBytes, AacEncMinBudgetBytes)
 
+proc msDecide(lSpec, rSpec: seq[float64]; bands: seq[int];
+    numSwb: int): seq[bool] =
+  ## Per-band M/S decision (reference rule): use M/S when the band
+  ## has energy and the smaller of mid/side energy is at most 1/8 of
+  ## the L/R energy — the discarded component is then nearly free.
+  result = newSeq[bool](numSwb)
+  for sfb in 0 ..< numSwb:
+    var eLr = 0.0
+    var eM = 0.0
+    var eS = 0.0
+    for k in bands[sfb] ..< min(bands[sfb + 1], lSpec.len):
+      let l = lSpec[k]
+      let r = rSpec[k]
+      eLr += l * l + r * r
+      let m = 0.5 * (l + r)
+      let s = 0.5 * (l - r)
+      eM += m * m
+      eS += s * s
+    result[sfb] = eLr > 0.0 and min(eM, eS) <= eLr / 8.0
+
+proc applyMs(lSpec, rSpec: seq[float64]; msUsed: seq[bool];
+    bands: seq[int]): tuple[mid, side: seq[float64]] =
+  ## Forward M/S matrix on flagged bands: `(m, s) = ((l+r)/2,
+  ## (l-r)/2)` (exact inverse of the decoder's `l = m+s` /
+  ## `r = m-s`); identity elsewhere. Inputs are not mutated (the
+  ## rate search re-assembles from the same spectra).
+  result.mid = lSpec
+  result.side = rSpec
+  for sfb, used in msUsed:
+    if not used:
+      continue
+    for k in bands[sfb] ..< min(bands[sfb + 1], lSpec.len):
+      let l = lSpec[k]
+      let r = rSpec[k]
+      result.mid[k] = 0.5 * (l + r)
+      result.side[k] = 0.5 * (l - r)
+
 proc assembleRawBlock(e: AacEncoder; specs: seq[seq[float64]];
     peak: float64; offset: int; bands: seq[int];
-    numSwb: int): seq[uint8] =
+    numSwb: int; tns: seq[AacTnsWire]): seq[uint8] =
   ## One raw_data_block at the given scalefactor offset (element id,
   ## channel body(ies), ID_END, byte pad).
   var w = newBitWriter()
   if e.opts.channels == 1:
     w.writeBits(0, 3) # ID_SCE
     w.writeBits(0, 4) # instance tag
-    encChannelBody(w, specs[0], bands, numSwb, peak, offset)
+    encChannelBody(w, specs[0], bands, numSwb, peak, offset, true, tns[0])
   else:
     w.writeBits(1, 3) # ID_CPE
     w.writeBits(0, 4) # instance tag
-    w.writeBit(false) # common_window = 0: independent ICS pair
-    encChannelBody(w, specs[0], bands, numSwb, peak, offset)
-    encChannelBody(w, specs[1], bands, numSwb, peak, offset)
+    let msUsed = msDecide(specs[0], specs[1], bands, numSwb)
+    let (codeL, codeR) = applyMs(specs[0], specs[1], msUsed, bands)
+    # common_window = 1: one shared ics_info, then ms_mask_present
+    # (0 none / 2 all / 1 + one bit per (group, sfb), group-major;
+    # long sequences have the single group 0).
+    w.writeBit(true)
+    w.writeBit(false) # shared ics reserved
+    w.writeBits(0, 2) # ONLY_LONG_SEQUENCE
+    w.writeBit(false) # sine window
+    w.writeBits(numSwb.uint32, 6) # max_sfb: full long table
+    w.writeBit(false) # no predictor data
+    let anyMs = msUsed.anyIt(it)
+    let allMs = numSwb > 0 and msUsed.allIt(it)
+    if allMs:
+      w.writeBits(2, 2)
+    elif anyMs:
+      w.writeBits(1, 2)
+      for used in msUsed:
+        w.writeBit(used)
+    else:
+      w.writeBits(0, 2)
+    encChannelBody(w, codeL, bands, numSwb, peak, offset, false, tns[0])
+    encChannelBody(w, codeR, bands, numSwb, peak, offset, false, tns[1])
   w.writeBits(7, 3) # ID_END
   w.flush() # zero-pads to the byte
   w.toBytes()
 
 proc searchOffset(e: AacEncoder; specs: seq[seq[float64]];
     peak: float64; budget: int; bands: seq[int];
-    numSwb: int): tuple[offset: int, blk: seq[uint8]] =
+    numSwb: int; tns: seq[AacTnsWire]): tuple[offset: int, blk: seq[uint8]] =
   ## Least scalefactor offset whose block fits `budget`, found from
   ## the previous frame's hint by galloping in doubling steps until
   ## bracketed, then bisecting (mirrors the reference `search_offset`;
   ## bits fall monotonically as the offset rises).
   template assemble(off: int): (bool, seq[uint8]) =
-    let blk = e.assembleRawBlock(specs, peak, off, bands, numSwb)
+    let blk = e.assembleRawBlock(specs, peak, off, bands, numSwb, tns)
     (blk.len <= budget, blk)
   let start = clamp(e.sfHint, AacEncMinSfOffset, AacEncMaxSfOffset)
   var fitOff = 0
@@ -497,6 +740,14 @@ proc finishEncoder*(e: AacEncoder): seq[seq[uint8]] =
   let numSwb = bands.len - 1
   if numSwb <= 0 or numSwb > 64:
     raise unsupportedError("aacenc: no scalefactor band table for rate")
+  var rateIdx = -1
+  for i, r in Mpeg4SampleRates:
+    if r == e.opts.sampleRateHz:
+      rateIdx = i
+      break
+  if rateIdx < 0 or rateIdx >= TnsMaxLongBands.len:
+    raise unsupportedError("aacenc: sample rate not ADTS-signallable")
+  let tnsEndBin = bands[min(numSwb, TnsMaxLongBands[rateIdx])]
   var win: array[2048, float64]
   for i in 0 ..< 2048:
     win[i] = sin(PI * (i.float64 + 0.5) / 2048.0)
@@ -516,12 +767,18 @@ proc finishEncoder*(e: AacEncoder): seq[seq[uint8]] =
           else: 0.0
         t[1024 + i] = v * win[1024 + i]
       specs[c] = encForwardMdct(t)
+    # TNS analysis per channel (before M/S + quantisation inside
+    # the rate search), gated on the temporal envelope.
+    var tnsRecords = newSeq[AacTnsWire](ch)
+    for c in 0 ..< ch:
+      tnsRecords[c] = tnsAnalyse(specs[c], hist[c], pcm[c], h * 1024,
+        tnsEndBin)
     var peak = 0.0 # pair peak anchors both channels' spread
     for c in 0 ..< ch:
       for v in specs[c]:
         peak = max(peak, abs(v))
     let (offset, blk) = e.searchOffset(specs, peak,
-      e.frameBudgetBytes(), bands, numSwb)
+      e.frameBudgetBytes(), bands, numSwb, tnsRecords)
     e.sfHint = offset
     result.add(blk)
     if h < nHops:

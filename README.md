@@ -340,8 +340,9 @@ if probeWav(bytes) == 255:
 - [ ] Later:
   - [ ] WavPack unsupported stub (tested + documented)
   - [ ] Vorbis encoder
-  - [ ] AAC encoder (Step C landed: long-only signal path; rate
-    loop, M/S, TNS, block switching pending)
+  - [ ] AAC encoder (Steps C-D3 landed: long-only signal path,
+    rate loop, M/S common_window, TNS; block switching, PNS,
+    intensity pending)
   - [ ] ALAC encoder
   - [ ] AIFF muxer
   - [ ] CAF muxer

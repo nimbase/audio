@@ -612,6 +612,73 @@ suite "aac encoder signal path":
     check snr > 40.0
     check maxErr < 0.05
 
+  test "correlated stereo takes the M/S path and stays clean":
+    # Identical L/R tone: every band decides M/S, the side channel
+    # is silent, and the common_window roundtrip must stay gated.
+    let n = 4 * 1024
+    var buf = newAudioSamples(sfS16, newAudioSpec(44_100, ChStereo), n)
+    buf.s16.renderWith(n, i):
+      let v = (0.4 * 32767.0 *
+        sin(2.0 * PI * 440.0 * i.float / 44100.0)).int16
+      buf.s16.planes[0][i] = v
+      buf.s16.planes[1][i] = v
+    buf.s16.numFrames = n
+    let bytes = encodeAacStream(buf, defaultAacEncoderOptions(44_100, 2))
+    check probeAac(bytes) == 255
+    let got = decodeAllAacF32(bytes, 2)
+    for c in 0 ..< 2:
+      var se = 0.0
+      var sig = 0.0
+      var maxErr = 0.0
+      for i in 0 ..< n - 16:
+        let a = 0.4 * 32767.0 *
+          sin(2.0 * PI * 440.0 * i.float / 44100.0) / 32768.0
+        let d = got[c][1024 + i].float64 - a
+        se += d * d
+        sig += a * a
+        maxErr = max(maxErr, abs(d))
+      echo "aac correlated ch", c, " snr=",
+        10.0 * log10(sig / max(se, 1e-18)), " maxErr=", maxErr
+      check 10.0 * log10(sig / max(se, 1e-18)) > 35.0
+      check maxErr < 0.05
+    # Channels must de-matrix back to the identical signal.
+    var chanDiff = 0.0
+    for i in 1024 ..< 1024 + n - 16:
+      chanDiff = max(chanDiff, abs(got[0][i].float64 - got[1][i].float64))
+    check chanDiff < 0.01
+
+  test "transient bursts roundtrip through TNS":
+    # Quiet tone + a 48-sample full-scale noise burst per hop: the
+    # temporal gate opens, TNS activates, and the analysis/synthesis
+    # pair must reconstruct (ffmpeg cross-check measured the same
+    # 17.06 dB SNR on this fixture class).
+    let n = 8 * 1024
+    var buf = newAudioSamples(sfS16, newAudioSpec(44_100, ChStereo), n)
+    var rng = 0xBEE5'u32
+    for i in 0 ..< n:
+      var v = 0.02 * 32767.0 * sin(2.0 * PI * 220.0 * i.float / 44100.0)
+      let ph = i mod 1024
+      if ph >= 300 and ph < 348:
+        rng = rng * 1664525'u32 + 1013904223'u32
+        v += ((rng shr 17).int16).float64 * 0.9
+      buf.s16.planes[0][i] = clamp(v, -32767.0, 32767.0).int16
+      buf.s16.planes[1][i] = buf.s16.planes[0][i]
+    buf.s16.numFrames = n
+    let bytes = encodeAacStream(buf, defaultAacEncoderOptions(44_100, 2))
+    check probeAac(bytes) == 255
+    let got = decodeAllAacF32(bytes, 2)
+    for c in 0 ..< 2:
+      var se = 0.0
+      var sig = 0.0
+      for i in 0 ..< n:
+        let a = buf.s16.planes[c][i].float64 / 32768.0
+        let d = got[c][1024 + i].float64 - a
+        se += d * d
+        sig += a * a
+      let snr = 10.0 * log10(sig / max(se, 1e-18))
+      echo "aac transient ch", c, " snr=", snr
+      check snr > 12.0
+
   test "tail pads to 1024, self-decodes":
     let t = encodeAacStream(toneS16(1500, false),
       defaultAacEncoderOptions(48_000, 1))
