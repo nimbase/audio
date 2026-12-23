@@ -25,7 +25,7 @@ const
     [0'i8, -1], [1, 0], [2, 0], [3, 0]]
     ## Table 62.
   TfAdjTransientSelect1*: array[4, array[2, TfAdjustment]] = [
-    [0'i8, -1], [1, -1], [2, -1], [3, -1]]
+    [0'i8, -1], [1, -1], [1, -1], [1, -1]]
     ## Table 63.
 
   TfLogpFirstTransient* = 2'u32   ## p(1) = 1/4.

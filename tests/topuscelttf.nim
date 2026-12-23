@@ -10,7 +10,7 @@ suite "opus celt tf resolution (RFC 6716 4.3.1, 4.3.4.5)":
     check TfAdjNontransientSelect0 == [[0'i8, -1], [0, -1], [0, -2], [0, -2]]
     check TfAdjNontransientSelect1 == [[0'i8, -1], [0, -2], [0, -3], [0, -3]]
     check TfAdjTransientSelect0 == [[0'i8, -1], [1, 0], [2, 0], [3, 0]]
-    check TfAdjTransientSelect1 == [[0'i8, -1], [1, -1], [2, -1], [3, -1]]
+    check TfAdjTransientSelect1 == [[0'i8, -1], [1, -1], [1, -1], [1, -1]]
 
   test "lookup pins":
     check tfAdjustment(cfs20, false, false, false) == 0
@@ -18,7 +18,8 @@ suite "opus celt tf resolution (RFC 6716 4.3.1, 4.3.4.5)":
     check tfAdjustment(cfs20, false, true, true) == -3
     check tfAdjustment(cfs20, true, false, false) == 3
     check tfAdjustment(cfs20, true, false, true) == 0
-    check tfAdjustment(cfs20, true, true, false) == 3
+    check tfAdjustment(cfs20, true, true, false) == 1
+    check tfAdjustment(cfs10, true, true, false) == 1
     check tfAdjustment(cfs20, true, true, true) == -1
     check tfAdjustment(cfs2_5, true, false, false) == 0
     check tfAdjustment(cfs5, true, false, false) == 1
@@ -34,8 +35,8 @@ suite "opus celt tf resolution (RFC 6716 4.3.1, 4.3.4.5)":
     # 20 ms non-transient disagrees on choice 1 (-2 vs -3).
     check tfSelectCanAffect(cfs20, false, [true])
     check not tfSelectCanAffect(cfs20, false, [false])
-    # Transient 20 ms agrees on choice 0 (3 vs 3), disagrees on 1.
-    check not tfSelectCanAffect(cfs20, true, [false])
+    # Transient 20 ms disagrees on both choices (3 vs 1, 0 vs -1).
+    check tfSelectCanAffect(cfs20, true, [false])
     check tfSelectCanAffect(cfs20, true, [true])
 
   test "empty range decodes empty":

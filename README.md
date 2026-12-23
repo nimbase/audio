@@ -329,7 +329,7 @@ if probeWav(bytes) == 255:
   MPEG-1/LSF), short/mixed blocks, VBR, Xing/Info, CRC, all MPEG rates
 - [x] AAC-LC decoder + ISOMP4 demuxer
 - [x] ALAC decoder + AIFF/CAF demuxers
-- [x] MKV/WebM demuxer (Vorbis/FLAC/MP3/AAC/ALAC/PCM decode, Opus demux-only)
+- [x] MKV/WebM demuxer (Vorbis/FLAC/MP3/AAC/ALAC/PCM/Opus decode)
 - [x] Streaming WAV: mmap source + 1 MiB byte pool, zero-copy views
 - [x] MP3 encoder/decoder fuzz harness (`tests/tfuzzmp3.nim`):
   hostile headers/side-info/Huffman-count/reservoir/configs/bytes,
@@ -340,7 +340,8 @@ if probeWav(bytes) == 255:
 - [ ] Later:
   - [ ] WavPack unsupported stub (tested + documented)
   - [ ] Vorbis encoder
-  - [ ] AAC encoder
+  - [ ] AAC encoder (Step C landed: long-only signal path; rate
+    loop, M/S, TNS, block switching pending)
   - [ ] ALAC encoder
   - [ ] AIFF muxer
   - [ ] CAF muxer
@@ -354,9 +355,13 @@ if probeWav(bytes) == 255:
     §4.2.7.9 synthesis core, Table-5 frame walker, §4.2.8 stereo
     unmix, §4.2.9 resampler, RFC 7845 §5 Ogg-Opus demux, SILK-only
     end-to-end decode bit-exact vs the reference crate with SNR
-    floors vs ffmpeg (resampler is non-normative); AudioError-only
-    hostile gates in `tests/topus*.nim` (17 suites);
-    CELT-only decode next (band layout landed)) + HE-AAC port
+    floors vs ffmpeg (resampler is non-normative); CELT band decode
+    (§4.3 energies/TF/spread/dynalloc/PVQ/anti-collapse) and
+    CELT-only end-to-end decode (§4.3.6 denormalise, §4.3.7 IMDCT +
+    overlap-add, §4.3.7.1 post-filter, §4.3.7.2 de-emphasis;
+    77/72 dB SNR vs ffmpeg on the WebM fixture); AudioError-only
+    hostile gates in `tests/topus*.nim` (22 suites);
+    Hybrid decode next) + HE-AAC port
     (fixture/matrix validation). Spec:
     [RFC 6716](https://tools.ietf.org/rfc/rfc6716.txt),
     [RFC 7845](https://tools.ietf.org/rfc/rfc7845.txt),

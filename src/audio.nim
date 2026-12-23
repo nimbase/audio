@@ -52,6 +52,7 @@ import ./audio/codecs/opus_celt_bands
 import ./audio/codecs/opus_celt_synth
 import ./audio/codecs/opus_celt_window
 import ./audio/codecs/opus_celt_synthesis
+import ./audio/codecs/opus_celt_frame
 import ./audio/codecs/alac
 import ./audio/dsp
 import ./audio/formats/wav
@@ -112,6 +113,7 @@ export opus_celt_bands
 export opus_celt_synth
 export opus_celt_window
 export opus_celt_synthesis
+export opus_celt_frame
 export alac
 export dsp
 export wav

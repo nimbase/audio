@@ -1,12 +1,13 @@
-## Opus decoder — RFC 6716 §4 SILK-only path (see `opus_types` for
-## framing, `OpusHead`, and routing).
+## Opus decoder — RFC 6716 §4 SILK-only and CELT-only paths (see
+## `opus_types` for framing, `OpusHead`, and routing).
 ##
 ## Decodes SILK-only packets end to end: per-frame §4 routing,
 ## packet header bits (§4.2.3/§4.2.4), Table-5 SILK frames, §4.2.7.9
 ## synthesis, §4.2.8 stereo unmix (with the mono one-sample delay),
-## and §4.2.9 resampling to 48 kHz. CELT-only and Hybrid packets
-## raise clean `ekUnsupported`; only `AudioError` escapes hostile
-## input.
+## and §4.2.9 resampling to 48 kHz. CELT-only packets run the full
+## §4.3 entropy decode plus §4.3.6–§4.3.7.2 synthesis at 48 kHz.
+## Hybrid packets raise clean `ekUnsupported`; only `AudioError`
+## escapes hostile input.
 
 import std/math
 import std/options
@@ -31,6 +32,11 @@ import ./opus_silk_fix
 import ./opus_silk_walk
 import ./opus_silk_stereo
 import ./opus_silk_resample
+import ./opus_celt_header
+import ./opus_celt_frame
+import ./opus_celt_layout
+import ./opus_celt_rate
+import ./opus_celt_synthesis
 
 # ------------------------------------------------------------ Decoder ---
 
@@ -63,6 +69,11 @@ type
     unmix*: StereoUnmixStateI16
     streamStereo*: bool
     hasStreamStereo*: bool
+    celtEnergy*: CeltEnergyState
+    celtSynth*: CeltSynthesis
+    hasCeltSynth*: bool
+    lastMode*: OpusMode
+    hasLastMode*: bool
     buf*: AudioSamples # sfF32, 48 kHz.
 
 proc resetSilkChannel(s: var OpusChannelState) =
@@ -101,7 +112,8 @@ proc newOpusDecoder*(params: AudioCodecParameters;
     raise unsupportedError("opus: only mono/stereo streams are supported")
   let spec = newAudioSpec(OpusSampleRateHz, chans)
   result = OpusDecoder(params: params, opts: opts, head: head,
-    gainLin: gain, nch: nch, buf: newAudioSamples(sfF32, spec,
+    gainLin: gain, nch: nch, celtEnergy: newCeltEnergyState(),
+    buf: newAudioSamples(sfF32, spec,
       OpusMaxPacketFrames))
   resetSilkChannel(result.ch[0])
   resetSilkChannel(result.ch[1])
@@ -126,6 +138,22 @@ method reset*(d: OpusDecoder) =
   resetSilkChannel(d.ch[1])
   resetStereoUnmixI16(d.unmix)
   d.hasStreamStereo = false
+  resetCeltEnergy(d.celtEnergy)
+  if d.hasCeltSynth:
+    resetCeltSynthesis(d.celtSynth)
+  d.hasLastMode = false
+
+proc resetSilkOnly(d: OpusDecoder) =
+  ## Fresh SILK histories after a CELT→SILK mode switch.
+  resetSilkChannel(d.ch[0])
+  resetSilkChannel(d.ch[1])
+  resetStereoUnmixI16(d.unmix)
+
+proc resetCeltOnly(d: OpusDecoder) =
+  ## Fresh CELT histories after a SILK→CELT mode switch.
+  resetCeltEnergy(d.celtEnergy)
+  if d.hasCeltSynth:
+    resetCeltSynthesis(d.celtSynth)
 
 proc fsKhzOf(bw: OpusSilkBandwidth): int {.inline.} =
   case bw
@@ -262,6 +290,87 @@ proc decodeSilkFrame*(d: OpusDecoder; data: openArray[uint8];
   if rd.hasError():
     raise decodeError("opus: corrupt SILK frame")
 
+proc celtEndBand(bw: OpusBandwidth): int {.inline.} =
+  ## §4.4 coded-band end by signalled bandwidth (NB→13, WB→17,
+  ## SWB→19, FB→21).
+  case bw
+  of obNb: 13
+  of obMb, obWb: 17
+  of obSwb: 19
+  of obFb: 21
+
+proc ensureCeltSynth(d: OpusDecoder; channels, n: int) =
+  ## (Re)builds/adapts the synthesis state without dropping carried
+  ## overlap/post-filter history across CELT frame-size changes.
+  if not d.hasCeltSynth:
+    d.celtSynth = newCeltSynthesis(channels, n)
+    d.hasCeltSynth = true
+  else:
+    setCeltGeometry(d.celtSynth, channels, n)
+
+proc decodeCeltFrame48k*(d: OpusDecoder; data: openArray[uint8];
+    toc: OpusToc; channels: int;
+    outL, outR: var seq[int16]) =
+  ## Decodes one CELT-only frame to 48 kHz i16 (mono → outL;
+  ## stereo → outL/outR), appending to the outputs.
+  let size = celtFrameSizeFromTenths(toc.frameTenthsMs)
+  let lm = size.ord
+  let n = celtFrameSamples(size)
+  let endBand = celtEndBand(toc.bandwidth)
+  d.ensureCeltSynth(channels, n)
+  var rd = initOpusRangeDecoder(data)
+  let outp = decodeCeltFrame(rd, data.len, 0, endBand, lm, channels,
+    d.celtEnergy)
+  if rd.hasError():
+    raise decodeError("opus: corrupt CELT frame")
+  # §4.3.6 denormalisation into the zero-padded frame spectrum.
+  let m = 1 shl lm
+  var freq = newSeq[float64](channels * n)
+  for c in 0 ..< channels:
+    for band in 0 ..< endBand:
+      let gain = outp.bandGain[c][band]
+      let off = m * bandEdge(band).int
+      let bandLen = min(m * bandWidth(band).int, n - off)
+      for j in 0 ..< bandLen:
+        freq[c * n + off + j] = gain * outp.x[c * outp.plane + off + j]
+  let blocks = if outp.transient: m else: 1
+  var framePcm = newSeq[int16](channels * n)
+  synthesizeCeltFrame(d.celtSynth, freq, blocks, outp.postFilter,
+    framePcm)
+  for j in 0 ..< n:
+    outL.add(framePcm[j * channels])
+    if channels == 2:
+      outR.add(framePcm[j * channels + 1])
+
+proc synthCeltSilenceFrame(d: OpusDecoder; toc: OpusToc; channels: int;
+    outL, outR: var seq[int16]) =
+  ## Zero-length (DTX/lost) CELT frame: push a silent spectrum
+  ## through synthesis so overlap tail and de-emphasis advance.
+  let size = celtFrameSizeFromTenths(toc.frameTenthsMs)
+  let n = celtFrameSamples(size)
+  d.ensureCeltSynth(channels, n)
+  let freq = newSeq[float64](channels * n)
+  var framePcm = newSeq[int16](channels * n)
+  synthesizeCeltFrame(d.celtSynth, freq, 1, none(CeltPostFilter),
+    framePcm)
+  for j in 0 ..< n:
+    outL.add(framePcm[j * channels])
+    if channels == 2:
+      outR.add(framePcm[j * channels + 1])
+
+proc render48k(d: OpusDecoder; internal: array[2, seq[int16]]) =
+  ## Shared 48 kHz i16 → planar f32 render (CELT path): gain,
+  ## truncate and gapless trims applied by the caller afterwards.
+  d.buf.f32.renderWith(internal[0].len, i):
+    discard i
+  for ch in 0 ..< d.nch:
+    for k in 0 ..< internal[ch].len:
+      var v = internal[ch][k].float32 / 32768.0'f32
+      if d.gainLin != 1.0:
+        v *= d.gainLin.float32
+      d.buf.f32.planes[ch][k] = v
+  d.buf.f32.truncate(internal[0].len)
+
 proc applyGaplessTrims(d: OpusDecoder; trimStart, trimEnd: Duration) =
   if d.buf.framesOf() > 0:
     let total = d.buf.framesOf()
@@ -275,9 +384,10 @@ method decodePacket*(d: OpusDecoder; pkt: Packet): AudioSamples =
   try:
     d.buf.f32.clear()
     let info = validateOpusPacket(pkt.data)
-    if info.toc.mode != omSilkOnly:
+    let mode = info.toc.mode
+    if mode == omHybrid:
       raise unsupportedError(
-        "opus: CELT/Hybrid decode is not yet implemented")
+        "opus: Hybrid decode is not yet implemented")
     let stereo = info.toc.stereo
     if stereo and d.nch != 2:
       raise decodeError("opus: stereo packet in mono stream")
@@ -289,6 +399,35 @@ method decodePacket*(d: OpusDecoder; pkt: Packet): AudioSamples =
     d.hasStreamStereo = true
     d.streamStereo = stereo
     let dualMono = not stereo and d.nch == 2
+    if d.hasLastMode and d.lastMode != mode:
+      # Layer switch: the incoming layer starts with fresh history
+      # (§4.5.2-style reset; CELT↔CELT size changes keep state).
+      if mode == omCeltOnly and d.lastMode == omSilkOnly:
+        d.resetCeltOnly()
+      elif mode == omSilkOnly and d.lastMode == omCeltOnly:
+        d.resetSilkOnly()
+    d.lastMode = mode
+    d.hasLastMode = true
+    if mode == omCeltOnly:
+      let channels = if stereo: 2 else: 1
+      var internal48: array[2, seq[int16]] = [@[], @[]]
+      for f in info.frames:
+        var lo = newSeq[int16]()
+        var ro = newSeq[int16]()
+        if f.len == 0:
+          d.synthCeltSilenceFrame(info.toc, channels, lo, ro)
+        else:
+          d.decodeCeltFrame48k(
+            pkt.data.toOpenArray(f.start, f.start + f.len - 1),
+            info.toc, channels, lo, ro)
+        for s in lo: internal48[0].add(s)
+        if channels == 2:
+          for s in ro: internal48[1].add(s)
+        elif dualMono:
+          for s in lo: internal48[1].add(s)
+      d.render48k(internal48)
+      d.applyGaplessTrims(pkt.trimStart, pkt.trimEnd)
+      return d.buf
     let routing = routeOpusFrame(info.toc)
     var internal: array[2, seq[int16]] = [@[], @[]]
     for f in info.frames:

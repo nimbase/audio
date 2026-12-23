@@ -6,6 +6,7 @@ import audio/audio
 import audio/codecs
 import audio/codecs/opus
 import audio/formats
+import audio/formats/mkv as mkvfmt
 import audio/formats/ogg as oggfmt
 import audio/io
 
@@ -97,6 +98,46 @@ suite "opus silk decode fixtures":
     let refs = readRefS16(FixDir & "ref_opus_silkwbmono_dec.wav", 1)
     # Measured ~18.5 dB vs ffmpeg; bit-exact vs the reference crate.
     check snrDb(refs[0], got[0]) > 15.0
+
+  test "celt-only webm stereo matches ffmpeg past pre-skip":
+    let bytes = readFileBytes(FixDir & "fix_opus_stereo.webm")
+    let w = openMkv(bytes)
+    registerOpus()
+    let dec = newOpusDecoder(w.tracks[0].codec,
+      AudioDecoderOptions(gapless: true, verify: false))
+    var got0: seq[float32] = @[]
+    var got1: seq[float32] = @[]
+    var n = 0
+    while true:
+      let pkt = w.nextPacket()
+      if pkt.isNone: break
+      let s = dec.decodePacket(pkt.get)
+      for i in 0 ..< s.framesOf():
+        got0.add(s.f32.planes[0][i])
+        got1.add(s.f32.planes[1][i])
+      inc n
+    check n == 51
+    check got0.len == 48960
+    check got1.len == 48960
+    let refs = readRefS16(FixDir & "ref_opus_celtstereo_dec.wav", 2)
+    check refs[0].len == 48000
+    # MKV carries no trim for the 312-sample OpusHead pre-skip, so
+    # the ffmpeg reference (pre-skip trimmed) aligns at offset 312.
+    # CELT synthesis is float IMDCT, so the gate is an SNR floor
+    # plus a small LSB bound, not bit-exactness. Measured ~77/72 dB,
+    # maxErr 3/7 LSB.
+    for (p, got) in [(0, got0), (1, got1)]:
+      var sig = 0.0
+      var err = 0.0
+      var maxErr = 0.0
+      for i in 0 ..< refs[p].len:
+        let wv = refs[p][i].float64
+        let gv = got[i + 312].float64 * 32768.0
+        sig += wv * wv
+        err += (wv - gv) * (wv - gv)
+        maxErr = max(maxErr, abs(wv - gv))
+      check 10.0 * log10(sig / err) > 60.0
+      check maxErr <= 16.0
 
   test "dual-mono stereo decodes identically on both channels":
     # The encoder wrote mono SILK frames (s=0) in a stereo container;

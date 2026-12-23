@@ -436,7 +436,7 @@ suite "opus routing (RFC 6716 section 3.1 + 4.2.2)":
       check not routeOpusFrame(opusTocFromByte((c shl 3))).lbrrBits
 
 suite "opus decoder":
-  test "empty packet is ekDecode, silk-only decodes, celt rejects":
+  test "empty packet is ekDecode, silk-only decodes, celt is hostile-safe":
     registerOpus()
     var params = forCodec(CodecOpus)
     params.sampleRate = some(48_000'u32)
@@ -462,12 +462,24 @@ suite "opus decoder":
     let got = mdec.decodePacket(Packet(trackId: 0, data: valid))
     check got.framesOf() == 960
     check got.f32.planes.len == 1
-    # CELT-only packets stay unsupported.
+    # CELT-only garbage decodes hostile-safe: either a clean CELT
+    # decode (960 frames/ch) or a clean ekDecode — never
+    # ekUnsupported now that CELT-only is implemented.
     var celt = @[tocByte(31, true, 0)]
     for i in 0 ..< 60:
       celt.add(0x55)
     try:
-      discard dec.decodePacket(Packet(trackId: 0, data: celt))
+      let s = dec.decodePacket(Packet(trackId: 0, data: celt))
+      check s.framesOf() == 960
+      check s.f32.planes.len == 2
+    except AudioError as e:
+      check e.kind == ekDecode
+    # Hybrid packets stay unsupported until the hybrid path lands.
+    var hybrid = @[tocByte(12, true, 0)]
+    for i in 0 ..< 60:
+      hybrid.add(0x55)
+    try:
+      discard dec.decodePacket(Packet(trackId: 0, data: hybrid))
       check false
     except AudioError as e:
       check e.kind == ekUnsupported

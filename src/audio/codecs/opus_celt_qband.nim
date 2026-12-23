@@ -166,22 +166,23 @@ proc quantBand*(ctx: var QuantBandCtx; d: var OpusRangeDecoder;
     bV -= qalloc
     var origFill = fillV
     var imid, iside: int32
-    var mid, side, delta: float64
+    var mid, side: float64
+    var delta: int32
     if itheta == 0:
       imid = 32767
       iside = 0
       fillV = fillV and ((1'u32 shl max(blocksV, 1)) - 1)
-      delta = -16384.0
+      delta = -16384
     elif itheta == 16384:
       imid = 0
       iside = 32767
       fillV = fillV and (((1'u32 shl max(blocksV, 1)) - 1) shl max(blocksV, 1))
-      delta = 16384.0
+      delta = 16384
     else:
       imid = bitexactCos(itheta)
       iside = bitexactCos(16384 - itheta)
       delta = fracMul16((n.int32 - 1) shl 7,
-        bitexactLog2tan(iside, imid)).float64
+        bitexactLog2tan(iside, imid))
     mid = imid.float64 / 32768.0
     side = iside.float64 / 32768.0
     if n == 2 and stereo:
@@ -224,11 +225,10 @@ proc quantBand*(ctx: var QuantBandCtx; d: var OpusRangeDecoder;
     else:
       if b0 > 1 and not stereo and (itheta and 0x3FFF) != 0:
         if itheta > 8192:
-          delta -= delta / float64(1 shl (4 - lmV))
+          delta -= delta shr (4 - lmV)
         else:
-          delta = min(delta, delta + (n.int32 shl BitRes).float64 /
-            float64(1 shl (5 - lmV)))
-      var mbits = max(0'i32, min(bV, (bV - delta.int32) div 2))
+          delta = min(0'i32, delta + ((n.int32 shl BitRes) shr (5 - lmV)))
+      var mbits = max(0'i32, min(bV, (bV - delta) div 2))
       var sbits = bV - mbits
       ctx.remainingBits -= qalloc
       let nextLevel = if stereo: level else: level + 1
